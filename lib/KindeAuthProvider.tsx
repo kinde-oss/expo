@@ -291,6 +291,7 @@ export const KindeAuthProvider = ({
     let expectedStepUpNonce: string | null = null;
     if (stepUpOptions) {
       const expoRequest = await request.getAuthRequestConfigAsync();
+      expectedStepUpNonce = randomUUID();
       // Custom URLs bypass Expo's URL builder, including its scope precedence and defaults.
       const { url } = await buildStepUpUrl(domain, {
         ...loginOptions,
@@ -300,7 +301,7 @@ export const KindeAuthProvider = ({
         scope: scopes as LoginMethodParams["scope"],
         hasSuccessPage: true,
         state: expoRequest.state,
-        nonce: randomUUID(),
+        nonce: expectedStepUpNonce,
         codeChallenge: expoRequest.codeChallenge,
         codeChallengeMethod: expoRequest.codeChallengeMethod,
       });
@@ -330,7 +331,9 @@ export const KindeAuthProvider = ({
         }
       }
 
-      expectedStepUpNonce = url.searchParams.get("nonce");
+      // We put the fresh nonce back on the final URL so Kinde receives the same
+      // value we check in the ID token, even if reauthState supplied an older one.
+      url.searchParams.set("nonce", expectedStepUpNonce);
       stepUpUrl = url.toString();
     }
 

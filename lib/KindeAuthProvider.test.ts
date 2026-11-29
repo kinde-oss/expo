@@ -68,6 +68,8 @@ const userCancelledAuthResult = (): AuthSessionResult => ({
   type: "cancel",
 });
 
+const GENERATED_STEP_UP_NONCE = "2e53b83c-a7ad-4d7f-a83c-df251f9f721e";
+
 const mocked = vi.hoisted(() => ({
   authRequest: vi.fn(),
   clearInsecureStorage: vi.fn(),
@@ -110,7 +112,7 @@ const mocked = vi.hoisted(() => ({
     (_options: Partial<LoginMethodParams>) => ({}),
   ),
   maybeCompleteAuthSession: vi.fn(),
-  randomUUID: vi.fn(() => "2e53b83c-a7ad-4d7f-a83c-df251f9f721e"),
+  randomUUID: vi.fn(() => GENERATED_STEP_UP_NONCE),
   promptAsync: vi.fn(
     async (
       _discovery: unknown,
@@ -215,7 +217,7 @@ vi.mock("@kinde/jwt-validator", () => ({
 }));
 
 vi.mock("@kinde/jwt-decoder", () => ({
-  jwtDecoder: vi.fn(),
+  jwtDecoder: vi.fn(() => ({ nonce: GENERATED_STEP_UP_NONCE })),
 }));
 
 vi.mock("base-64", () => ({
@@ -883,7 +885,7 @@ describe("KindeAuthProvider step-up consumer API", () => {
       scope: ["openid", "profile", "email"],
       hasSuccessPage: true,
       state: "expo-state",
-      nonce: "2e53b83c-a7ad-4d7f-a83c-df251f9f721e",
+      nonce: GENERATED_STEP_UP_NONCE,
       codeChallenge: "expo-challenge",
       codeChallengeMethod: "S256",
     });
@@ -961,6 +963,7 @@ describe("KindeAuthProvider step-up consumer API", () => {
       redirect_uri: redirectUri,
       response_type: "code",
       state: "expo-state",
+      nonce: GENERATED_STEP_UP_NONCE,
       code_challenge: "expo-challenge",
       code_challenge_method: "S256",
       scope: "openid profile email offline",
@@ -1313,42 +1316,66 @@ describe("KindeAuthProvider token session lock", () => {
   );
 
   it.each([
-    { name: "matching", claims: { nonce: "sent-nonce" }, success: true },
-    { name: "different", claims: { nonce: "old-nonce" }, success: false },
-    { name: "missing", claims: {}, success: false },
-  ])(
-    "checks a $name ID-token nonce before writing the session",
-    async ({ claims, success }) => {
-      vi.spyOn(console, "error").mockImplementation(() => {});
-      const { auth, storage } = await createProvider();
-      mocked.stepUp.mockResolvedValueOnce({
-        url: new URL("https://example.kinde.com/oauth2/auth?nonce=sent-nonce"),
-        state: "expo-state",
-        nonce: "sent-nonce",
-        codeChallenge: "expo-challenge",
-        codeVerifier: "shared-verifier",
-      });
-      vi.mocked(jwtDecoder).mockReturnValueOnce(claims);
-
-      const result = await auth.stepUp({ acr: "mfa" });
-
-      expect(jwtDecoder).toHaveBeenCalledWith("id-token");
-      if (success) {
-        expect(result.success).toBe(true);
-        expect(storage.setSessionItem).toHaveBeenCalledWith(
-          StorageKeys.idToken,
-          "id-token",
-        );
-      } else {
-        expect(result).toEqual({
-          success: false,
-          errorMessage: "Step-up ID token nonce does not match the request.",
-        });
-        expect(storage.setSessionItem).not.toHaveBeenCalled();
-        expect(storage.removeSessionItem).not.toHaveBeenCalled();
-      }
+    {
+      name: "accepts the generated nonce on a plain step-up request",
+      claims: { nonce: GENERATED_STEP_UP_NONCE },
+      success: true,
     },
-  );
+    {
+      name: "accepts the generated nonce even if reauth state replaces it in the built URL",
+      restoredNonce: "old-nonce",
+      claims: { nonce: GENERATED_STEP_UP_NONCE },
+      success: true,
+    },
+    {
+      name: "rejects the nonce from reauth state in the ID token",
+      restoredNonce: "old-nonce",
+      claims: { nonce: "old-nonce" },
+      success: false,
+    },
+    { name: "rejects a missing ID-token nonce", claims: {}, success: false },
+  ])("$name", async ({ restoredNonce, claims, success }) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { auth, storage } = await createProvider();
+    const builderNonce = restoredNonce ?? GENERATED_STEP_UP_NONCE;
+    const url = new URL("https://example.kinde.com/oauth2/auth");
+    url.searchParams.set("nonce", builderNonce);
+    mocked.stepUp.mockResolvedValueOnce({
+      url,
+      state: "expo-state",
+      nonce: builderNonce,
+      codeChallenge: "expo-challenge",
+      codeVerifier: "shared-verifier",
+    });
+    vi.mocked(jwtDecoder).mockReturnValueOnce(claims);
+
+    const result = await auth.stepUp({
+      acr: "mfa",
+      ...(restoredNonce && {
+        reauthState: btoa(JSON.stringify({ nonce: restoredNonce })),
+      }),
+    });
+
+    expect(jwtDecoder).toHaveBeenCalledWith("id-token");
+    if (success) {
+      expect(result.success).toBe(true);
+      expect(storage.setSessionItem).toHaveBeenCalledWith(
+        StorageKeys.idToken,
+        "id-token",
+      );
+    } else {
+      expect(result).toEqual({
+        success: false,
+        errorMessage: "Step-up ID token nonce does not match the request.",
+      });
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+      expect(storage.removeSessionItem).not.toHaveBeenCalled();
+    }
+    const promptedUrl = mocked.promptAsync.mock.calls[0][1].url;
+    expect(new URL(promptedUrl!).searchParams.getAll("nonce")).toEqual([
+      GENERATED_STEP_UP_NONCE,
+    ]);
+  });
 
   it("leaves the existing session untouched when step-up omits a replacement refresh token", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
