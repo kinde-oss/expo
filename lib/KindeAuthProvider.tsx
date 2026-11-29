@@ -20,6 +20,7 @@ import {
   PromptTypes,
   setActiveStorage,
   StorageKeys,
+  clearRefreshTimer,
   setRefreshTimer,
   refreshToken,
   withTokenSessionLock,
@@ -442,79 +443,106 @@ export const KindeAuthProvider = ({
               }
             }
 
-            if (exchangeCodeResponse.idToken) {
-              if (enhancedSecurity && !stepUpOptions) {
-                const idTokenValidationResult = await validateToken({
-                  token: exchangeCodeResponse.idToken,
-                  domain: domain,
-                });
+            let savedAccessToken = false;
+            try {
+              if (exchangeCodeResponse.idToken) {
+                if (enhancedSecurity && !stepUpOptions) {
+                  const idTokenValidationResult = await validateToken({
+                    token: exchangeCodeResponse.idToken,
+                    domain: domain,
+                  });
 
-                if (idTokenValidationResult.valid) {
+                  if (idTokenValidationResult.valid) {
+                    await storage.setSessionItem(
+                      StorageKeys.idToken,
+                      exchangeCodeResponse.idToken,
+                    );
+                  } else {
+                    console.error(
+                      `Invalid id token`,
+                      idTokenValidationResult.message,
+                    );
+                  }
+                } else {
                   await storage.setSessionItem(
                     StorageKeys.idToken,
                     exchangeCodeResponse.idToken,
                   );
-                } else {
-                  console.error(
-                    `Invalid id token`,
-                    idTokenValidationResult.message,
-                  );
                 }
-              } else {
-                await storage.setSessionItem(
-                  StorageKeys.idToken,
-                  exchangeCodeResponse.idToken,
-                );
               }
-            }
 
-            let savedAccessToken = false;
-            if (exchangeCodeResponse.accessToken) {
-              if (enhancedSecurity && !stepUpOptions) {
-                const accessTokenValidationResult = await validateToken({
-                  token: exchangeCodeResponse.accessToken,
-                  domain: domain,
-                });
-                if (accessTokenValidationResult.valid) {
+              if (exchangeCodeResponse.accessToken) {
+                if (enhancedSecurity && !stepUpOptions) {
+                  const accessTokenValidationResult = await validateToken({
+                    token: exchangeCodeResponse.accessToken,
+                    domain: domain,
+                  });
+                  if (accessTokenValidationResult.valid) {
+                    await storage.setSessionItem(
+                      StorageKeys.accessToken,
+                      exchangeCodeResponse.accessToken,
+                    );
+                    savedAccessToken = true;
+                  } else {
+                    console.error(
+                      `Invalid access token`,
+                      accessTokenValidationResult.message,
+                    );
+                  }
+                } else {
                   await storage.setSessionItem(
                     StorageKeys.accessToken,
                     exchangeCodeResponse.accessToken,
                   );
                   savedAccessToken = true;
-                } else {
+                }
+              }
+              await persistRefreshToken(
+                storage,
+                exchangeCodeResponse.refreshToken,
+              );
+            } catch (writeError) {
+              if (stepUpOptions) {
+                clearRefreshTimer();
+                setIsAuthenticated(false);
+
+                // Wait for every deletion attempt before a queued refresh can read storage.
+                const removals = await Promise.allSettled([
+                  ...[StorageKeys.idToken, StorageKeys.accessToken].map(
+                    async (key) => storage.removeSessionItem(key),
+                  ),
+                  clearPersistedRefreshToken(storage),
+                ]);
+                if (removals.some((result) => result.status === "rejected")) {
                   console.error(
-                    `Invalid access token`,
-                    accessTokenValidationResult.message,
+                    "Could not fully clear the session after a step-up write failed.",
                   );
                 }
-              } else {
-                await storage.setSessionItem(
-                  StorageKeys.accessToken,
-                  exchangeCodeResponse.accessToken,
-                );
-                savedAccessToken = true;
               }
+              throw writeError;
             }
-            await persistRefreshToken(storage, exchangeCodeResponse.refreshToken);
 
             if (exchangeCodeResponse.refreshToken) {
-              setRefreshTimer(exchangeCodeResponse.expiresIn || 60, async () => {
-                try {
-                  await refreshToken({ domain, clientId, onRefresh });
-                } catch (error) {
-                  callbacks?.onError?.(
-                    {
-                      error: "ERR_REFRESH",
-                      errorDescription:
-                        error instanceof Error
-                          ? error.message
-                          : "Unknown error",
-                    },
-                    {},
-                    contextValue,
-                  );
-                }
-              });
+              setRefreshTimer(
+                exchangeCodeResponse.expiresIn || 60,
+                async () => {
+                  try {
+                    await refreshToken({ domain, clientId, onRefresh });
+                  } catch (error) {
+                    callbacks?.onError?.(
+                      {
+                        error: "ERR_REFRESH",
+                        errorDescription:
+                          error instanceof Error
+                            ? error.message
+                            : "Unknown error",
+                      },
+                      {},
+                      contextValue,
+                    );
+                  }
+                },
+              );
             }
             return { exchangeCodeResponse, savedAccessToken };
           });

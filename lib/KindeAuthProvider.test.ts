@@ -71,6 +71,8 @@ const userCancelledAuthResult = (): AuthSessionResult => ({
 const mocked = vi.hoisted(() => ({
   authRequest: vi.fn(),
   clearInsecureStorage: vi.fn(),
+  clearRefreshTimer: vi.fn(),
+  setIsAuthenticated: vi.fn(),
   getAuthenticationContext: vi.fn(
     async (_domain: string): Promise<AuthenticationContext | null> => null,
   ),
@@ -291,6 +293,7 @@ vi.mock("@kinde/js-utils", async (importOriginal) => {
     MemoryStorage: class {},
     refreshToken: mocked.refreshToken,
     clearInsecureStorage: mocked.clearInsecureStorage,
+    clearRefreshTimer: mocked.clearRefreshTimer,
     setActiveStorage: vi.fn(),
     setInsecureStorage: mocked.setInsecureStorage,
     setRefreshTimer: mocked.setRefreshTimer,
@@ -309,12 +312,13 @@ const configureProviderState = (
     SessionManager,
     "getSessionItem" | "removeSessionItem" | "removeItems" | "setSessionItem"
   >,
+  isAuthenticated = false,
 ) => {
   const useStateMock = React.useState as unknown as ReturnType<typeof vi.fn>;
 
   useStateMock.mockReset();
   useStateMock
-    .mockImplementationOnce(() => [false, vi.fn()])
+    .mockImplementationOnce(() => [isAuthenticated, mocked.setIsAuthenticated])
     .mockImplementationOnce(() => [true, vi.fn()])
     .mockImplementationOnce(() => [storage, vi.fn()])
     .mockImplementationOnce(() => [true, vi.fn()]);
@@ -327,9 +331,13 @@ const mockUser: UserProfile = {
 
 const createStorage = () => ({
   getSessionItem: vi.fn(async (): Promise<string | null> => null),
-  removeSessionItem: vi.fn(async () => undefined),
+  removeSessionItem: vi.fn<(key: StorageKeys) => Promise<void>>(
+    async () => undefined,
+  ),
   removeItems: vi.fn(async () => undefined),
-  setSessionItem: vi.fn(async () => undefined),
+  setSessionItem: vi.fn<(key: StorageKeys, value: unknown) => Promise<void>>(
+    async () => undefined,
+  ),
 });
 
 const createProvider = async (
@@ -339,10 +347,11 @@ const createProvider = async (
     onSuccess?: ReturnType<typeof vi.fn>;
   },
   config: Partial<Parameters<typeof KindeAuthProvider>[0]["config"]> = {},
+  { isAuthenticated = false }: { isAuthenticated?: boolean } = {},
 ) => {
   const storage = createStorage();
 
-  configureProviderState(storage);
+  configureProviderState(storage, isAuthenticated);
 
   const { KindeAuthProvider } = await import("./KindeAuthProvider");
   const providerElement = KindeAuthProvider({
@@ -1112,6 +1121,50 @@ describe("KindeAuthProvider token session lock", () => {
       finishWrite();
     }
   });
+
+  it.each([StorageKeys.accessToken, StorageKeys.refreshToken])(
+    "clears the session when the step-up %s write fails",
+    async (failedKey) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const onError = vi.fn();
+      const { auth, storage } = await createProvider({ onError }, undefined, {
+        isAuthenticated: true,
+      });
+      const storedTokens = new Map<StorageKeys, unknown>([
+        [StorageKeys.idToken, "old-id-token"],
+        [StorageKeys.accessToken, "old-access-token"],
+        [StorageKeys.refreshToken, "old-refresh-token"],
+      ]);
+      const writeError = new Error("Could not persist the replacement token.");
+      storage.setSessionItem.mockImplementation(async (key, value) => {
+        if (key === failedKey) throw writeError;
+        storedTokens.set(key, value);
+      });
+      storage.removeSessionItem.mockImplementation(async (key) => {
+        storedTokens.delete(key);
+      });
+      mocked.exchangeCodeAsync.mockResolvedValueOnce({
+        idToken: "new-id-token",
+        accessToken: "new-access-token",
+        refreshToken: "new-refresh-token",
+      });
+
+      expect(auth.isAuthenticated).toBe(true);
+      await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+        success: false,
+        errorMessage: writeError.message,
+      });
+      expect([...storedTokens]).toEqual([]);
+      expect(mocked.setIsAuthenticated).toHaveBeenCalledExactlyOnceWith(false);
+      expect(mocked.clearRefreshTimer).toHaveBeenCalledOnce();
+      expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledExactlyOnceWith(
+        { error: "ERR_LOGIN", errorDescription: writeError.message },
+        {},
+        auth,
+      );
+    },
+  );
 
   it("releases the lock when exchange times out and ignores a late token response", async () => {
     vi.useFakeTimers();

@@ -124,12 +124,19 @@ export const persistRefreshToken = async (
 export const clearPersistedRefreshToken = async (
   storage: SessionManager,
 ): Promise<void> => {
-  await storage.removeSessionItem(StorageKeys.refreshToken);
-
+  const stores = [storage];
   const insecureStorage = getInsecureStorage();
   if (insecureStorage && insecureStorage !== storage) {
-    await insecureStorage.removeSessionItem(StorageKeys.refreshToken);
+    stores.push(insecureStorage);
   }
+
+  const removals = await Promise.allSettled(
+    stores.map(async (store) =>
+      store.removeSessionItem(StorageKeys.refreshToken),
+    ),
+  );
+  const failedRemoval = removals.find((result) => result.status === "rejected");
+  if (failedRemoval) throw failedRemoval.reason;
 };
 
 export const getPersistedRefreshToken = async (
