@@ -808,6 +808,48 @@ describe("KindeAuthProvider step-up consumer API", () => {
     expect(mocked.isStepUpSupported).toHaveBeenCalledWith(domain);
   });
 
+  it("warms web step-up discovery before the first click", async () => {
+    const domain = "https://slow-discovery.kinde.test";
+    const { isStepUpSupported, stepUp } =
+      await vi.importActual<typeof import("@kinde/js-utils")>(
+        "@kinde/js-utils",
+      );
+    let finishDiscovery!: (response: Response) => void;
+    const discovery = new Promise<Response>((resolve) => {
+      finishDiscovery = resolve;
+    });
+    const discoveryResponse = Response.json({ acr_values_supported: ["mfa"] });
+    const fetchDiscovery = vi.fn(() => discovery);
+    vi.stubGlobal("fetch", fetchDiscovery);
+
+    try {
+      mocked.isStepUpSupported.mockImplementation(isStepUpSupported);
+      vi.mocked(React.useEffect).mockImplementationOnce((effect) => {
+        effect();
+      });
+      const { auth } = await createProvider(undefined, { domain });
+      expect(fetchDiscovery).toHaveBeenCalledTimes(1);
+      expect(mocked.promptAsync).not.toHaveBeenCalled();
+
+      const ready = auth.isStepUpSupported();
+      finishDiscovery(discoveryResponse);
+      await expect(ready).resolves.toBe(true);
+
+      mocked.stepUp.mockImplementationOnce((issuer, options) =>
+        stepUp(issuer, options as Parameters<typeof stepUp>[1]),
+      );
+      mocked.promptAsync.mockResolvedValueOnce(userCancelledAuthResult());
+      await auth.stepUp({ acr: "mfa" });
+
+      expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
+      expect(fetchDiscovery).toHaveBeenCalledTimes(1);
+    } finally {
+      finishDiscovery(discoveryResponse);
+      mocked.isStepUpSupported.mockReset();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("builds the step-up URL with provider settings and Expo state, nonce, and PKCE", async () => {
     const { auth } = await createProvider(undefined, {
       domain: "https://tenant.kinde.com",

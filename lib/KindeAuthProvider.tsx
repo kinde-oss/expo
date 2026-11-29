@@ -24,6 +24,7 @@ import {
   setRefreshTimer,
   refreshToken,
   withTokenSessionLock,
+  isStepUpSupported,
   stepUp as buildStepUpUrl,
   UnmetAuthenticationRequirementsError,
   LoginRequiredError,
@@ -195,6 +196,14 @@ export const KindeAuthProvider = ({
 
   const [storage, setStorage] = useState<SessionManager>();
   const [isStorageReady, setIsStorageReady] = useState(false);
+
+  useEffect(() => {
+    // A cold discovery fetch in buildStepUpUrl() can delay promptAsync()
+    // long enough for the browser to block the popup. That's why we
+    // prefetch discovery only on web.
+    if (Platform.OS !== "web") return;
+    void isStepUpSupported(domain).catch(() => undefined);
+  }, [domain]);
 
   useEffect(() => {
     const initializeStorage = async () => {
