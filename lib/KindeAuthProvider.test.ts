@@ -342,7 +342,9 @@ const createStorage = () => ({
   removeSessionItem: vi.fn<(key: StorageKeys) => Promise<void>>(
     async () => undefined,
   ),
-  removeItems: vi.fn(async () => undefined),
+  removeItems: vi.fn<(...keys: StorageKeys[]) => Promise<void>>(
+    async () => undefined,
+  ),
   setSessionItem: vi.fn<(key: StorageKeys, value: unknown) => Promise<void>>(
     async () => undefined,
   ),
@@ -1172,6 +1174,56 @@ describe("KindeAuthProvider token session lock", () => {
       finishWrite();
     }
   });
+
+  it.each(["login", "stepUp"] as const)(
+    "keeps the user signed out when logout overlaps the %s code exchange",
+    async (method) => {
+      vi.useFakeTimers();
+      const { auth, storage } = await createProvider(undefined, undefined, {
+        isAuthenticated: true,
+      });
+      const storedTokens = new Map<StorageKeys, unknown>([
+        [StorageKeys.idToken, "old-id-token"],
+        [StorageKeys.accessToken, "old-access-token"],
+        [StorageKeys.refreshToken, "old-refresh-token"],
+      ]);
+      storage.setSessionItem.mockImplementation(async (key, value) => {
+        storedTokens.set(key, value);
+      });
+      storage.removeItems.mockImplementation(async (...keys) => {
+        for (const key of keys) storedTokens.delete(key);
+      });
+      storage.removeSessionItem.mockImplementation(async (key) => {
+        storedTokens.delete(key);
+      });
+
+      const tokens = {
+        idToken: "new-id-token",
+        accessToken: "new-access-token",
+        refreshToken: "new-refresh-token",
+      };
+      let completeExchange!: (result: typeof tokens) => void;
+      mocked.exchangeCodeAsync.mockReturnValueOnce(
+        new Promise((resolve) => {
+          completeExchange = resolve;
+        }),
+      );
+
+      const authentication =
+        method === "login" ? auth.login() : auth.stepUp({ acr: "mfa" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocked.exchangeCodeAsync).toHaveBeenCalledOnce();
+
+      const logout = auth.logout();
+      await vi.advanceTimersByTimeAsync(0);
+      completeExchange(tokens);
+
+      await expect(authentication).resolves.toMatchObject({ success: true });
+      await expect(logout).resolves.toEqual({ success: true });
+      expect([...storedTokens]).toEqual([]);
+      expect(mocked.setIsAuthenticated.mock.calls).toEqual([[true], [false]]);
+    },
+  );
 
   it.each([StorageKeys.accessToken, StorageKeys.refreshToken])(
     "clears the session when the step-up %s write fails",

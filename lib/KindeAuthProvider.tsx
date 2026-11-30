@@ -399,184 +399,178 @@ export const KindeAuthProvider = ({
       }
 
       if (request && codeResponse?.type === "success") {
-        const { exchangeCodeResponse, savedAccessToken } =
-          await withTokenSessionLock(async () => {
-            let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        const exchangeCodeResponse = await withTokenSessionLock(async () => {
+          let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-            // Expo does not expose an abort signal here. Time out only the
-            // exchange so its response cannot reach storage if the timer wins.
-            const exchangeCodeResponse = await Promise.race([
-              exchangeCodeAsync(
-                {
-                  clientId,
-                  code: codeResponse.params.code,
-                  extraParams: request.codeVerifier
-                    ? { code_verifier: request.codeVerifier }
-                    : undefined,
-                  redirectUri: authRedirectUri,
-                },
-                { tokenEndpoint: `${domain}/oauth2/token` },
-              ),
-              new Promise<never>((_, reject) => {
-                timeoutId = setTimeout(
-                  () =>
-                    reject(new Error("Authorization code exchange timed out.")),
-                  TOKEN_EXCHANGE_TIMEOUT_MS,
-                );
-              }),
-            ]).finally(() => clearTimeout(timeoutId));
+          // Expo does not expose an abort signal here. Time out only the
+          // exchange so its response cannot reach storage if the timer wins.
+          const exchangeCodeResponse = await Promise.race([
+            exchangeCodeAsync(
+              {
+                clientId,
+                code: codeResponse.params.code,
+                extraParams: request.codeVerifier
+                  ? { code_verifier: request.codeVerifier }
+                  : undefined,
+                redirectUri: authRedirectUri,
+              },
+              { tokenEndpoint: `${domain}/oauth2/token` },
+            ),
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(
+                () =>
+                  reject(new Error("Authorization code exchange timed out.")),
+                TOKEN_EXCHANGE_TIMEOUT_MS,
+              );
+            }),
+          ]).finally(() => clearTimeout(timeoutId));
 
-            const enhancedSecurity = config.enhancedSecurity || false;
-            if (stepUpOptions) {
-              const { accessToken, idToken, refreshToken } =
-                exchangeCodeResponse;
-              if (!accessToken || !idToken) {
-                throw new Error(
-                  "Step-up did not return both an access token and an ID token.",
-                );
-              }
-              if (!refreshToken && (await getPersistedRefreshToken(storage))) {
-                throw new Error(
-                  "Step-up did not return a replacement refresh token.",
-                );
-              }
+          const enhancedSecurity = config.enhancedSecurity || false;
+          if (stepUpOptions) {
+            const { accessToken, idToken, refreshToken } = exchangeCodeResponse;
+            if (!accessToken || !idToken) {
+              throw new Error(
+                "Step-up did not return both an access token and an ID token.",
+              );
+            }
+            if (!refreshToken && (await getPersistedRefreshToken(storage))) {
+              throw new Error(
+                "Step-up did not return a replacement refresh token.",
+              );
+            }
 
-              if (enhancedSecurity) {
-                const idTokenValidationResult = await validateToken({
-                  token: idToken,
-                  domain,
-                });
-                if (!idTokenValidationResult.valid) {
-                  throw new Error("Step-up returned an invalid ID token.");
-                }
-
-                const accessTokenValidationResult = await validateToken({
-                  token: accessToken,
-                  domain,
-                });
-                if (!accessTokenValidationResult.valid) {
-                  throw new Error("Step-up returned an invalid access token.");
-                }
+            if (enhancedSecurity) {
+              const idTokenValidationResult = await validateToken({
+                token: idToken,
+                domain,
+              });
+              if (!idTokenValidationResult.valid) {
+                throw new Error("Step-up returned an invalid ID token.");
               }
 
-              if (
-                expectedStepUpNonce !== null &&
-                jwtDecoder<{ nonce?: string }>(idToken)?.nonce !==
-                  expectedStepUpNonce
-              ) {
-                throw new Error(
-                  "Step-up ID token nonce does not match the request.",
-                );
+              const accessTokenValidationResult = await validateToken({
+                token: accessToken,
+                domain,
+              });
+              if (!accessTokenValidationResult.valid) {
+                throw new Error("Step-up returned an invalid access token.");
               }
             }
 
-            let savedAccessToken = false;
-            try {
-              if (exchangeCodeResponse.idToken) {
-                if (enhancedSecurity && !stepUpOptions) {
-                  const idTokenValidationResult = await validateToken({
-                    token: exchangeCodeResponse.idToken,
-                    domain: domain,
-                  });
+            if (
+              expectedStepUpNonce !== null &&
+              jwtDecoder<{ nonce?: string }>(idToken)?.nonce !==
+                expectedStepUpNonce
+            ) {
+              throw new Error(
+                "Step-up ID token nonce does not match the request.",
+              );
+            }
+          }
 
-                  if (idTokenValidationResult.valid) {
-                    await storage.setSessionItem(
-                      StorageKeys.idToken,
-                      exchangeCodeResponse.idToken,
-                    );
-                  } else {
-                    console.error(
-                      `Invalid id token`,
-                      idTokenValidationResult.message,
-                    );
-                  }
-                } else {
+          let savedAccessToken = false;
+          try {
+            if (exchangeCodeResponse.idToken) {
+              if (enhancedSecurity && !stepUpOptions) {
+                const idTokenValidationResult = await validateToken({
+                  token: exchangeCodeResponse.idToken,
+                  domain: domain,
+                });
+
+                if (idTokenValidationResult.valid) {
                   await storage.setSessionItem(
                     StorageKeys.idToken,
                     exchangeCodeResponse.idToken,
                   );
-                }
-              }
-
-              if (exchangeCodeResponse.accessToken) {
-                if (enhancedSecurity && !stepUpOptions) {
-                  const accessTokenValidationResult = await validateToken({
-                    token: exchangeCodeResponse.accessToken,
-                    domain: domain,
-                  });
-                  if (accessTokenValidationResult.valid) {
-                    await storage.setSessionItem(
-                      StorageKeys.accessToken,
-                      exchangeCodeResponse.accessToken,
-                    );
-                    savedAccessToken = true;
-                  } else {
-                    console.error(
-                      `Invalid access token`,
-                      accessTokenValidationResult.message,
-                    );
-                  }
                 } else {
+                  console.error(
+                    `Invalid id token`,
+                    idTokenValidationResult.message,
+                  );
+                }
+              } else {
+                await storage.setSessionItem(
+                  StorageKeys.idToken,
+                  exchangeCodeResponse.idToken,
+                );
+              }
+            }
+
+            if (exchangeCodeResponse.accessToken) {
+              if (enhancedSecurity && !stepUpOptions) {
+                const accessTokenValidationResult = await validateToken({
+                  token: exchangeCodeResponse.accessToken,
+                  domain: domain,
+                });
+                if (accessTokenValidationResult.valid) {
                   await storage.setSessionItem(
                     StorageKeys.accessToken,
                     exchangeCodeResponse.accessToken,
                   );
                   savedAccessToken = true;
-                }
-              }
-              await persistRefreshToken(
-                storage,
-                exchangeCodeResponse.refreshToken,
-              );
-            } catch (writeError) {
-              if (stepUpOptions) {
-                clearRefreshTimer();
-                setIsAuthenticated(false);
-
-                // Wait for every deletion attempt before a queued refresh can read storage.
-                const removals = await Promise.allSettled([
-                  ...[StorageKeys.idToken, StorageKeys.accessToken].map(
-                    async (key) => storage.removeSessionItem(key),
-                  ),
-                  clearPersistedRefreshToken(storage),
-                ]);
-                if (removals.some((result) => result.status === "rejected")) {
+                } else {
                   console.error(
-                    "Could not fully clear the session after a step-up write failed.",
+                    `Invalid access token`,
+                    accessTokenValidationResult.message,
                   );
                 }
+              } else {
+                await storage.setSessionItem(
+                  StorageKeys.accessToken,
+                  exchangeCodeResponse.accessToken,
+                );
+                savedAccessToken = true;
               }
-              throw writeError;
             }
+            await persistRefreshToken(
+              storage,
+              exchangeCodeResponse.refreshToken,
+            );
+          } catch (writeError) {
+            if (stepUpOptions) {
+              clearRefreshTimer();
+              setIsAuthenticated(false);
 
-            if (exchangeCodeResponse.refreshToken) {
-              setRefreshTimer(
-                exchangeCodeResponse.expiresIn || 60,
-                async () => {
-                  try {
-                    await refreshToken({ domain, clientId, onRefresh });
-                  } catch (error) {
-                    callbacks?.onError?.(
-                      {
-                        error: "ERR_REFRESH",
-                        errorDescription:
-                          error instanceof Error
-                            ? error.message
-                            : "Unknown error",
-                      },
-                      {},
-                      contextValue,
-                    );
-                  }
-                },
-              );
+              // Wait for every deletion attempt before a queued refresh can read storage.
+              const removals = await Promise.allSettled([
+                ...[StorageKeys.idToken, StorageKeys.accessToken].map(
+                  async (key) => storage.removeSessionItem(key),
+                ),
+                clearPersistedRefreshToken(storage),
+              ]);
+              if (removals.some((result) => result.status === "rejected")) {
+                console.error(
+                  "Could not fully clear the session after a step-up write failed.",
+                );
+              }
             }
-            return { exchangeCodeResponse, savedAccessToken };
-          });
+            throw writeError;
+          }
 
-        if (savedAccessToken) {
-          setIsAuthenticated(true);
-        }
+          if (exchangeCodeResponse.refreshToken) {
+            setRefreshTimer(exchangeCodeResponse.expiresIn || 60, async () => {
+              try {
+                await refreshToken({ domain, clientId, onRefresh });
+              } catch (error) {
+                callbacks?.onError?.(
+                  {
+                    error: "ERR_REFRESH",
+                    errorDescription:
+                      error instanceof Error ? error.message : "Unknown error",
+                  },
+                  {},
+                  contextValue,
+                );
+              }
+            });
+          }
+          // Update auth state before releasing the lock to logout cleanup.
+          if (savedAccessToken) {
+            setIsAuthenticated(true);
+          }
+          return exchangeCodeResponse;
+        });
+
         const user = await getUserProfile();
         if (user && !suppressCallbacks) {
           callbacks?.onSuccess?.(user, {}, contextValue);
@@ -789,7 +783,6 @@ export const KindeAuthProvider = ({
     const cleanup = async () => {
       await storage.removeItems(StorageKeys.accessToken, StorageKeys.idToken);
       await clearPersistedRefreshToken(storage);
-      callbacks?.onEvent?.(AuthEvent.logout, {}, contextValue);
       setIsAuthenticated(false);
     };
 
@@ -863,7 +856,8 @@ export const KindeAuthProvider = ({
     }
 
     try {
-      await cleanup();
+      await withTokenSessionLock(cleanup);
+      callbacks?.onEvent?.(AuthEvent.logout, {}, contextValue);
     } catch (err: unknown) {
       console.error(err);
       success = false;
