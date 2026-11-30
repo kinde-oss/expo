@@ -152,6 +152,7 @@ vi.mock("react", async () => {
 vi.mock("expo-auth-session", () => ({
   AuthRequest: class {
     state = "expo-state";
+    url: string | null = null;
     codeVerifier: string | undefined;
 
     constructor(private readonly config: AuthRequestConfig) {
@@ -175,7 +176,8 @@ vi.mock("expo-auth-session", () => ({
       if (this.config.scopes?.length) {
         params.set("scope", this.config.scopes.join(" "));
       }
-      return `${authorizationEndpoint}?${params}`;
+      this.url = `${authorizationEndpoint}?${params}`;
+      return this.url;
     }
 
     async getAuthRequestConfigAsync() {
@@ -183,10 +185,14 @@ vi.mock("expo-auth-session", () => ({
       return mocked.getAuthRequestConfigAsync();
     }
 
-    async promptAsync(...args: unknown[]) {
-      return mocked.promptAsync(
-        ...(args as Parameters<typeof mocked.promptAsync>),
-      );
+    async promptAsync(
+      discovery: { authorizationEndpoint: string },
+      options: AuthRequestPromptOptions,
+    ) {
+      if (!options.url && !this.url) {
+        await this.makeAuthUrlAsync(discovery);
+      }
+      return mocked.promptAsync(discovery, options);
     }
   },
   exchangeCodeAsync: mocked.exchangeCodeAsync,
@@ -1526,11 +1532,16 @@ describe("KindeAuthProvider callback errors", () => {
     {
       code: "unmet_authentication_requirements",
       className: "UnmetAuthenticationRequirementsError",
+      options: { acr: "mfa", maxAge: 0 },
     },
-    { code: "login_required", className: "LoginRequiredError" },
+    {
+      code: "login_required",
+      className: "LoginRequiredError",
+      options: { acrValues: "mfa", maxAge: 0 },
+    },
   ] as const)(
     "should reject $code with the shared error class and preserve the session without retrying",
-    async ({ code, className }) => {
+    async ({ code, className, options }) => {
       const errors = await import("./index");
       const onError = vi.fn();
       const onSuccess = vi.fn();
@@ -1542,7 +1553,7 @@ describe("KindeAuthProvider callback errors", () => {
       });
       mocked.promptAsync.mockResolvedValueOnce(authOAuthErrorResult(code));
 
-      const result = auth.stepUp({ acr: "mfa", maxAge: 0 });
+      const result = auth.stepUp(options);
 
       await expect(result).rejects.toBeInstanceOf(errors[className]);
       await expect(result).rejects.toMatchObject({
@@ -1565,18 +1576,36 @@ describe("KindeAuthProvider callback errors", () => {
     },
   );
 
-  it.each(["login", "register"] as const)(
-    "should propagate unmet authentication requirements through %s",
-    async (method) => {
+  it.each<{
+    method: "login" | "register";
+    acrValues?: LoginMethodParams["acrValues"];
+    acr: "phr" | null;
+  }>([
+    { method: "login", acrValues: "phr", acr: "phr" },
+    { method: "login", acrValues: ["mfa", "phr"], acr: "phr" },
+    { method: "login", acrValues: ["phr", "mfa"], acr: "phr" },
+    { method: "register", acr: null },
+  ])(
+    "should report acr=$acr in the $method error for acrValues=$acrValues",
+    async ({ method, acrValues, acr }) => {
       const { UnmetAuthenticationRequirementsError } = await import("./index");
+      const { mapLoginMethodParamsForUrl } =
+        await vi.importActual<typeof import("@kinde/js-utils")>(
+          "@kinde/js-utils",
+        );
+      mocked.mapLoginMethodParamsForUrl.mockImplementationOnce(
+        mapLoginMethodParamsForUrl,
+      );
       const { auth } = await createProvider();
       mocked.promptAsync.mockResolvedValueOnce(
         authOAuthErrorResult("unmet_authentication_requirements"),
       );
 
-      await expect(auth[method]({ maxAge: 0 })).rejects.toBeInstanceOf(
+      const result = auth[method]({ acrValues, maxAge: 0 });
+      await expect(result).rejects.toBeInstanceOf(
         UnmetAuthenticationRequirementsError,
       );
+      await expect(result).rejects.toMatchObject({ acr, maxAge: 0 });
       expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
       expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
     },

@@ -1,4 +1,5 @@
 import {
+  type AcrValue,
   LoginMethodParams,
   getClaim,
   getClaims,
@@ -366,10 +367,24 @@ export const KindeAuthProvider = ({
       if (codeResponse.type === "error") {
         const { state } = codeResponse.params;
         if (state && state === request.state) {
+          const authUrl = stepUpUrl ?? request.url;
+          const sent = authUrl
+            ? new URL(authUrl).searchParams.get("acr_values")
+            : null;
+          const levels = sent?.split(/\s+/) ?? [];
+
+          // Kinde applies the strongest requested level, regardless of order.
+          let acr: AcrValue | null = null;
+          if (levels.includes("phr")) {
+            acr = "phr";
+          } else if (levels.includes("mfa")) {
+            acr = "mfa";
+          }
+
           const details = {
             errorDescription: codeResponse.params.error_description ?? "",
             state,
-            acr: stepUpOptions?.acr,
+            acr,
             maxAge: loginOptions.maxAge,
           };
           if (
