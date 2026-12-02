@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, expectTypeOf } from "vitest";
+import { getClaim } from "./utils";
 import type {
   LoginSuccessResponse,
   LoginFailureResponse,
@@ -11,6 +12,15 @@ import type {
 } from "./types";
 
 describe("types", () => {
+  it("types the ID token organizations claim as an array of named organizations", () => {
+    const getOrganizationsClaim = () => getClaim("organizations", "idToken");
+
+    expectTypeOf(getOrganizationsClaim).returns.resolves.toEqualTypeOf<{
+      name: "organizations";
+      value: { id: string; name: string }[] | undefined;
+    } | null>();
+  });
+
   describe("LoginSuccessResponse", () => {
     it("should match the expected shape", () => {
       const response: LoginSuccessResponse = {
