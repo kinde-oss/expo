@@ -102,9 +102,33 @@ enum AuthEvent {
 }
 
 const TOKEN_EXCHANGE_TIMEOUT_MS = 30_000;
+const TOKEN_VALIDATION_TIMEOUT_MS = 30_000;
 const SWITCH_ORG_SILENT_AUTH_TIMEOUT_MS = 30_000;
 const SWITCH_ORG_SILENT_AUTH_TIMEOUT_MESSAGE =
   "Organization switch timed out waiting for silent authentication. Your identity provider session may be stale.";
+
+const validateBeforeDeadline = async (
+  options: Parameters<typeof validateToken>[0],
+  deadline: number,
+) => {
+  const remainingMs = deadline - Date.now();
+  const timeoutError = new Error("Token validation timed out.");
+  if (remainingMs <= 0) throw timeoutError;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      validateToken(options),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeoutError), remainingMs);
+      }),
+    ]);
+    if (Date.now() >= deadline) throw timeoutError;
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 type SwitchOrgOptions = NonNullable<Parameters<KindeAuthHook["switchOrg"]>[1]>;
 
@@ -440,18 +464,20 @@ export const KindeAuthProvider = ({
             }
 
             if (enhancedSecurity) {
-              const idTokenValidationResult = await validateToken({
-                token: idToken,
-                domain,
-              });
+              const stepUpValidationDeadline =
+                Date.now() + TOKEN_VALIDATION_TIMEOUT_MS;
+              const idTokenValidationResult = await validateBeforeDeadline(
+                { token: idToken, domain },
+                stepUpValidationDeadline,
+              );
               if (!idTokenValidationResult.valid) {
                 throw new Error("Step-up returned an invalid ID token.");
               }
 
-              const accessTokenValidationResult = await validateToken({
-                token: accessToken,
-                domain,
-              });
+              const accessTokenValidationResult = await validateBeforeDeadline(
+                { token: accessToken, domain },
+                stepUpValidationDeadline,
+              );
               if (!accessTokenValidationResult.valid) {
                 throw new Error("Step-up returned an invalid access token.");
               }
@@ -468,16 +494,29 @@ export const KindeAuthProvider = ({
             }
           }
 
+          // Validate before writing either token so a timeout leaves storage untouched.
+          const validateLoginTokens = enhancedSecurity && !stepUpOptions;
+          const loginDeadline = Date.now() + TOKEN_VALIDATION_TIMEOUT_MS;
+          const loginIdTokenValidationResult =
+            validateLoginTokens && exchangeCodeResponse.idToken
+              ? await validateBeforeDeadline(
+                  { token: exchangeCodeResponse.idToken, domain },
+                  loginDeadline,
+                )
+              : undefined;
+          const loginAccessTokenValidationResult =
+            validateLoginTokens && exchangeCodeResponse.accessToken
+              ? await validateBeforeDeadline(
+                  { token: exchangeCodeResponse.accessToken, domain },
+                  loginDeadline,
+                )
+              : undefined;
+
           let savedAccessToken = false;
           try {
             if (exchangeCodeResponse.idToken) {
-              if (enhancedSecurity && !stepUpOptions) {
-                const idTokenValidationResult = await validateToken({
-                  token: exchangeCodeResponse.idToken,
-                  domain: domain,
-                });
-
-                if (idTokenValidationResult.valid) {
+              if (loginIdTokenValidationResult) {
+                if (loginIdTokenValidationResult.valid) {
                   await storage.setSessionItem(
                     StorageKeys.idToken,
                     exchangeCodeResponse.idToken,
@@ -485,7 +524,7 @@ export const KindeAuthProvider = ({
                 } else {
                   console.error(
                     `Invalid id token`,
-                    idTokenValidationResult.message,
+                    loginIdTokenValidationResult.message,
                   );
                 }
               } else {
@@ -497,12 +536,8 @@ export const KindeAuthProvider = ({
             }
 
             if (exchangeCodeResponse.accessToken) {
-              if (enhancedSecurity && !stepUpOptions) {
-                const accessTokenValidationResult = await validateToken({
-                  token: exchangeCodeResponse.accessToken,
-                  domain: domain,
-                });
-                if (accessTokenValidationResult.valid) {
+              if (loginAccessTokenValidationResult) {
+                if (loginAccessTokenValidationResult.valid) {
                   await storage.setSessionItem(
                     StorageKeys.accessToken,
                     exchangeCodeResponse.accessToken,
@@ -511,7 +546,7 @@ export const KindeAuthProvider = ({
                 } else {
                   console.error(
                     `Invalid access token`,
-                    accessTokenValidationResult.message,
+                    loginAccessTokenValidationResult.message,
                   );
                 }
               } else {

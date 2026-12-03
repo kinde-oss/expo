@@ -1313,6 +1313,58 @@ describe("KindeAuthProvider token session lock", () => {
     expect(onSuccess).not.toHaveBeenCalled();
   });
 
+  it.each(["login", "stepUp"] as const)(
+    "releases logout after the shared validation deadline for %s and ignores a late result",
+    async (method) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { auth, storage } = await createProvider(undefined, {
+        enhancedSecurity: true,
+      });
+      let finishAccessCheck!: (result: { valid: boolean }) => void;
+      const accessCheck = new Promise<{ valid: boolean }>((resolve) => {
+        finishAccessCheck = resolve;
+      });
+      mocked.validateToken
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) =>
+              setTimeout(() => resolve({ valid: true }), 20_000),
+            ),
+        )
+        .mockReturnValueOnce(accessCheck);
+
+      const authentication =
+        method === "login" ? auth.login() : auth.stepUp({ acr: "mfa" });
+      let logout: ReturnType<typeof auth.logout> | undefined;
+      try {
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(mocked.validateToken).toHaveBeenCalledTimes(2);
+        logout = auth.logout();
+
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(storage.removeItems).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(storage.removeItems).toHaveBeenCalledOnce();
+        await expect(authentication).resolves.toEqual({
+          success: false,
+          errorMessage: "Token validation timed out.",
+        });
+        await expect(logout).resolves.toEqual({ success: true });
+        expect(storage.setSessionItem).not.toHaveBeenCalled();
+      } finally {
+        finishAccessCheck({ valid: true });
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.all([authentication, logout]);
+      }
+
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+      expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      expect(mocked.setIsAuthenticated).toHaveBeenCalledExactlyOnceWith(false);
+    },
+  );
+
   it.each([
     ["access token", { idToken: "stepped-up-id-token", refreshToken: "RT2" }],
     [
