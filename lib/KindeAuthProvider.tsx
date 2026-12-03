@@ -48,6 +48,7 @@ import {
   useState,
   useMemo,
   useCallback,
+  useRef,
 } from "react";
 import { DEFAULT_TOKEN_SCOPES } from "./constants";
 import {
@@ -131,9 +132,16 @@ const validateBeforeDeadline = async (
 };
 
 type SwitchOrgOptions = NonNullable<Parameters<KindeAuthHook["switchOrg"]>[1]>;
+type StepUpLifetime = { ended: boolean };
+
+const stepUpSessionEnded = (): LoginResponse => ({
+  success: false,
+  errorMessage: "The session ended before step-up completed.",
+});
 
 type AuthenticateOptions = Partial<LoginMethodParams> & {
   stepUpOptions?: StepUpOptions;
+  stepUpLifetime?: StepUpLifetime;
   authTimeoutMs?: number;
   suppressCallbacks?: boolean;
   browserOptions?: KindeBrowserOptions;
@@ -216,6 +224,7 @@ export const KindeAuthProvider = ({
   const scopes = config.scopes?.split(" ") || DEFAULT_TOKEN_SCOPES.split(" ");
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const stepUpLifetimeRef = useRef<StepUpLifetime>({ ended: false });
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const redirectUri = makeRedirectUri();
 
@@ -281,6 +290,7 @@ export const KindeAuthProvider = ({
   ): Promise<LoginResponse> => {
     const {
       stepUpOptions,
+      stepUpLifetime,
       authTimeoutMs,
       suppressCallbacks,
       browserOptions,
@@ -423,7 +433,9 @@ export const KindeAuthProvider = ({
       }
 
       if (request && codeResponse?.type === "success") {
-        const exchangeCodeResponse = await withTokenSessionLock(async () => {
+        const tokenSessionResult = await withTokenSessionLock(async () => {
+          if (stepUpLifetime?.ended) return null;
+
           let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
           // Expo does not expose an abort signal here. Time out only the
@@ -604,15 +616,18 @@ export const KindeAuthProvider = ({
           return exchangeCodeResponse;
         });
 
+        if (tokenSessionResult === null) return stepUpSessionEnded();
+
         const user = await getUserProfile();
+        if (stepUpLifetime?.ended) return stepUpSessionEnded();
         if (user && !suppressCallbacks) {
           callbacks?.onSuccess?.(user, {}, contextValue);
         }
 
         return {
           success: true,
-          accessToken: exchangeCodeResponse.accessToken,
-          idToken: exchangeCodeResponse.idToken!,
+          accessToken: tokenSessionResult.accessToken,
+          idToken: tokenSessionResult.idToken!,
         };
       }
       if (!suppressCallbacks) {
@@ -691,14 +706,22 @@ export const KindeAuthProvider = ({
     }
 
     const { acr: _acr, ...loginOptions } = options;
+    const stepUpLifetime = stepUpLifetimeRef.current;
     const response = await authenticate({
       ...loginOptions,
       stepUpOptions: options,
+      stepUpLifetime,
       suppressCallbacks: true,
       browserOptions,
     });
-    await handleLoginResponse(response, AuthEvent.stepUp);
-    return response;
+    const user =
+      response.success && !stepUpLifetime.ended ? await getUserProfile() : null;
+    const finalResponse =
+      response.success && stepUpLifetime.ended
+        ? stepUpSessionEnded()
+        : response;
+    notifyLoginResponse(finalResponse, AuthEvent.stepUp, user);
+    return finalResponse;
   };
 
   const switchOrg = async (
@@ -758,12 +781,12 @@ export const KindeAuthProvider = ({
     }
   };
 
-  const handleLoginResponse = async (
+  const notifyLoginResponse = (
     response: LoginResponse,
-    eventType: AuthEvent = AuthEvent.login,
+    eventType: AuthEvent,
+    user: UserProfile | null,
   ) => {
     if (response.success) {
-      const user = await getUserProfile();
       if (user) {
         callbacks?.onEvent?.(eventType, response, contextValue);
         callbacks?.onSuccess?.(user, {}, contextValue);
@@ -778,6 +801,14 @@ export const KindeAuthProvider = ({
         contextValue,
       );
     }
+  };
+
+  const handleLoginResponse = async (
+    response: LoginResponse,
+    eventType: AuthEvent = AuthEvent.login,
+  ) => {
+    const user = response.success ? await getUserProfile() : null;
+    notifyLoginResponse(response, eventType, user);
   };
 
   /**
@@ -814,6 +845,9 @@ export const KindeAuthProvider = ({
       });
     }
     const cleanup = async () => {
+      // Pending step-ups keep the ended object; new attempts get a fresh one.
+      stepUpLifetimeRef.current.ended = true;
+      stepUpLifetimeRef.current = { ended: false };
       await storage.removeItems(StorageKeys.accessToken, StorageKeys.idToken);
       await clearPersistedRefreshToken(storage);
       setIsAuthenticated(false);

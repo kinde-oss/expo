@@ -145,6 +145,7 @@ vi.mock("react", async () => {
     useContext: vi.fn(),
     useEffect: vi.fn(),
     useMemo: vi.fn((factory) => factory()),
+    useRef: vi.fn((initialValue) => ({ current: initialValue })),
     useState: vi.fn(),
   };
 });
@@ -1220,12 +1221,75 @@ describe("KindeAuthProvider token session lock", () => {
       await vi.advanceTimersByTimeAsync(0);
       completeExchange(tokens);
 
-      await expect(authentication).resolves.toMatchObject({ success: true });
+      const result = await authentication;
+      if (method === "login") expect(result.success).toBe(true);
       await expect(logout).resolves.toEqual({ success: true });
       expect([...storedTokens]).toEqual([]);
       expect(mocked.setIsAuthenticated.mock.calls).toEqual([[true], [false]]);
     },
   );
+
+  it.each([1, 2])(
+    "does not report step-up success after logout during profile read %i",
+    async (readNumber) => {
+      const onEvent = vi.fn();
+      const onSuccess = vi.fn();
+      const { auth } = await createProvider({ onEvent, onSuccess });
+      let completeProfileRead!: (user: UserProfile) => void;
+      const pendingProfile = new Promise<UserProfile>((resolve) => {
+        completeProfileRead = resolve;
+      });
+      if (readNumber === 2)
+        mocked.getUserProfile.mockResolvedValueOnce(mockUser);
+      mocked.getUserProfile.mockReturnValueOnce(pendingProfile);
+
+      const stepUp = auth.stepUp({ acr: "mfa" });
+      try {
+        await vi.waitFor(() =>
+          expect(mocked.getUserProfile).toHaveBeenCalledTimes(readNumber),
+        );
+        await expect(auth.logout()).resolves.toEqual({ success: true });
+      } finally {
+        completeProfileRead(mockUser);
+      }
+
+      await expect(stepUp).resolves.toEqual({
+        success: false,
+        errorMessage: "The session ended before step-up completed.",
+      });
+      expect(onEvent.mock.calls.map(([event]) => event)).toEqual(["logout"]);
+      expect(onSuccess).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not exchange a step-up code after logout while its browser is open", async () => {
+    const { auth, storage } = await createProvider();
+    let completePrompt!: (result: AuthSessionResult) => void;
+    mocked.promptAsync.mockReturnValueOnce(
+      new Promise((resolve) => {
+        completePrompt = resolve;
+      }),
+    );
+
+    const stepUp = auth.stepUp({ acr: "mfa" });
+    try {
+      await vi.waitFor(() => expect(mocked.promptAsync).toHaveBeenCalledOnce());
+      await expect(auth.logout()).resolves.toEqual({ success: true });
+    } finally {
+      completePrompt(authSuccessResult());
+    }
+
+    await expect(stepUp).resolves.toEqual({
+      success: false,
+      errorMessage: "The session ended before step-up completed.",
+    });
+    expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+    expect(storage.setSessionItem).not.toHaveBeenCalled();
+
+    await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+      success: true,
+    });
+  });
 
   it.each([StorageKeys.accessToken, StorageKeys.refreshToken])(
     "clears the session when the step-up %s write fails",
