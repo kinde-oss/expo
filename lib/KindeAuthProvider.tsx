@@ -562,22 +562,20 @@ export const KindeAuthProvider = ({
               exchangeCodeResponse.refreshToken,
             );
           } catch (writeError) {
-            if (stepUpOptions) {
-              clearRefreshTimer();
-              setIsAuthenticated(false);
+            clearRefreshTimer();
+            setIsAuthenticated(false);
 
-              // Wait for every deletion attempt before a queued refresh can read storage.
-              const removals = await Promise.allSettled([
-                ...[StorageKeys.idToken, StorageKeys.accessToken].map(
-                  async (key) => storage.removeSessionItem(key),
-                ),
-                clearPersistedRefreshToken(storage),
-              ]);
-              if (removals.some((result) => result.status === "rejected")) {
-                console.error(
-                  "Could not fully clear the session after a step-up write failed.",
-                );
-              }
+            // Wait for every deletion attempt before a queued refresh can read storage.
+            const removals = await Promise.allSettled([
+              ...[StorageKeys.idToken, StorageKeys.accessToken].map(
+                async (key) => storage.removeSessionItem(key),
+              ),
+              clearPersistedRefreshToken(storage),
+            ]);
+            if (removals.some((result) => result.status === "rejected")) {
+              console.error(
+                "Could not fully clear the session after a token write failed.",
+              );
             }
             throw writeError;
           }

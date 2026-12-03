@@ -338,7 +338,9 @@ const mockUser: UserProfile = {
 };
 
 const createStorage = () => ({
-  getSessionItem: vi.fn(async (): Promise<string | null> => null),
+  getSessionItem: vi.fn<(key: StorageKeys) => Promise<string | null>>(
+    async () => null,
+  ),
   removeSessionItem: vi.fn<(key: StorageKeys) => Promise<void>>(
     async () => undefined,
   ),
@@ -1268,6 +1270,35 @@ describe("KindeAuthProvider token session lock", () => {
       );
     },
   );
+
+  it("clears the session when the login refresh token write fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { auth, storage } = await createProvider();
+    const storedTokens = new Map<StorageKeys, string>();
+    const writeError = new Error("Could not persist the refresh token.");
+    storage.setSessionItem.mockImplementation(async (key, value) => {
+      if (key === StorageKeys.refreshToken) throw writeError;
+      storedTokens.set(key, value as string);
+    });
+    storage.getSessionItem.mockImplementation(
+      async (key) => storedTokens.get(key) ?? null,
+    );
+    storage.removeSessionItem.mockImplementation(async (key) => {
+      storedTokens.delete(key);
+    });
+    mocked.exchangeCodeAsync.mockResolvedValueOnce({
+      idToken: "new-id-token",
+      accessToken: "new-access-token",
+      refreshToken: "new-refresh-token",
+    });
+
+    await expect(auth.login()).resolves.toEqual({
+      success: false,
+      errorMessage: writeError.message,
+    });
+    await expect(auth.getAccessToken()).resolves.toBeNull();
+    expect(storedTokens.size).toBe(0);
+  });
 
   it("releases the lock when exchange times out and ignores a late token response", async () => {
     vi.useFakeTimers();
