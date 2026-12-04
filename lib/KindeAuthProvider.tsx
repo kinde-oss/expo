@@ -408,6 +408,7 @@ export const KindeAuthProvider = ({
           errorMessage: "Verification window was closed.",
         };
       }
+      const stepUpStartedAt = Math.floor(Date.now() / 1000);
       const promptAsync = request.promptAsync(
         {
           authorizationEndpoint: `${domain}/oauth2/auth`,
@@ -531,13 +532,46 @@ export const KindeAuthProvider = ({
               }
             }
 
+            const claims = jwtDecoder<{
+              nonce?: string;
+              acr?: unknown;
+              auth_time?: unknown;
+            }>(idToken);
             if (
               expectedStepUpNonce !== null &&
-              jwtDecoder<{ nonce?: string }>(idToken)?.nonce !==
-                expectedStepUpNonce
+              claims?.nonce !== expectedStepUpNonce
             ) {
               throw new Error(
                 "Step-up ID token nonce does not match the request.",
+              );
+            }
+
+            const sent = stepUpUrl ? new URL(stepUpUrl).searchParams : null;
+            const levels = sent?.get("acr_values")?.split(/\s+/) ?? [];
+            const matchesAcr =
+              (!levels.includes("phr") || claims?.acr === "phr") &&
+              (!levels.includes("mfa") ||
+                claims?.acr === "mfa" ||
+                claims?.acr === "phr");
+
+            const sentMaxAge = sent?.get("max_age");
+            let matchesFreshness = true;
+            if (sentMaxAge != null) {
+              const now = Math.floor(Date.now() / 1000);
+              const maxAge = Number(sentMaxAge);
+              // Zero asks for a new verification, not a zero-second-old token.
+              const earliest = maxAge === 0 ? stepUpStartedAt : now - maxAge;
+              const authTime = claims?.auth_time;
+              matchesFreshness =
+                typeof authTime === "number" &&
+                Number.isFinite(authTime) &&
+                authTime >= earliest &&
+                authTime <= now;
+            }
+
+            if (!matchesAcr || !matchesFreshness) {
+              throw new Error(
+                "Step-up did not meet the requested authentication context.",
               );
             }
           }

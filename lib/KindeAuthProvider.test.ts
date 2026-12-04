@@ -224,7 +224,11 @@ vi.mock("@kinde/jwt-validator", () => ({
 }));
 
 vi.mock("@kinde/jwt-decoder", () => ({
-  jwtDecoder: vi.fn(() => ({ nonce: GENERATED_STEP_UP_NONCE })),
+  jwtDecoder: vi.fn(() => ({
+    nonce: GENERATED_STEP_UP_NONCE,
+    acr: "mfa",
+    auth_time: Math.floor(Date.now() / 1000),
+  })),
 }));
 
 vi.mock("base-64", () => ({
@@ -1729,6 +1733,62 @@ describe("KindeAuthProvider token session lock", () => {
       GENERATED_STEP_UP_NONCE,
     ]);
   });
+
+  it.each([
+    ["phr", 0, "mfa", 1005, false],
+    ["phr", 0, "phr", 999, false],
+    ["phr", 0, "phr", undefined, false],
+    ["phr", 0, "phr", 1005, true],
+    ["mfa", 0, "phr", 1005, true],
+    [undefined, 300, undefined, 709, false],
+    [undefined, 300, undefined, 710, true],
+    [undefined, undefined, undefined, undefined, true],
+  ] as const)(
+    "validates step-up context before writing: %j %j %j %j → %j",
+    async (requiredAcr, sentMaxAge, acr, authTime, success) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(1_000_000);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { auth, storage } = await createProvider();
+      const url = new URL("https://example.kinde.com/oauth2/auth");
+      if (requiredAcr) url.searchParams.set("acr_values", requiredAcr);
+      if (sentMaxAge === undefined) {
+        url.searchParams.set("prompt", "login");
+      } else {
+        url.searchParams.set("max_age", String(sentMaxAge));
+      }
+      mocked.stepUp.mockResolvedValueOnce({
+        url,
+        state: "expo-state",
+        nonce: "shared-nonce",
+        codeChallenge: "expo-challenge",
+        codeVerifier: "shared-verifier",
+      });
+      mocked.promptAsync.mockImplementationOnce(async () => {
+        vi.setSystemTime(1_010_000);
+        return authSuccessResult();
+      });
+      vi.mocked(jwtDecoder).mockReturnValueOnce({
+        nonce: GENERATED_STEP_UP_NONCE,
+        acr,
+        auth_time: authTime,
+      });
+      const result = await auth.stepUp({
+        acr: requiredAcr,
+        maxAge: sentMaxAge ?? 0,
+      });
+      expect(result.success).toBe(success);
+      if (!success) {
+        expect(result).toMatchObject({
+          errorMessage:
+            "Step-up did not meet the requested authentication context.",
+        });
+        expect(storage.setSessionItem).not.toHaveBeenCalled();
+        expect(storage.removeSessionItem).not.toHaveBeenCalled();
+        expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("leaves the existing session untouched when step-up omits a replacement refresh token", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
