@@ -1126,6 +1126,116 @@ describe("KindeAuthProvider token session lock", () => {
     vi.restoreAllMocks();
   });
 
+  it.each(["complete", "close", "logout", "discovery error"] as const)(
+    "reserves one named window during slow web step-up: %s",
+    async (outcome) => {
+      const { auth } = await createProvider();
+      const popup = {
+        closed: false,
+        document: {
+          title: "",
+          head: { append: vi.fn() },
+          body: { style: {}, textContent: "" },
+          createElement: (tagName: string) => ({ tagName }),
+        },
+        close() {
+          this.closed = true;
+        },
+      };
+      const open = vi.fn(() => popup);
+      vi.stubGlobal("window", { open });
+      let finish!: (value: { url: URL }) => void;
+      let fail!: (error: Error) => void;
+      mocked.stepUp.mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          finish = resolve;
+          fail = reject;
+        }),
+      );
+      const pending = auth.stepUp({ acr: "mfa" });
+      // No await: the reservation must still be in the original click handler.
+      expect(open).toHaveBeenCalledExactlyOnceWith(
+        "about:blank",
+        expect.stringMatching(/^kinde-step-up-/),
+        expect.any(String),
+      );
+      expect(popup.document.body.textContent).toContain(
+        "Preparing verification",
+      );
+      await vi.waitFor(() => expect(mocked.stepUp).toHaveBeenCalledOnce());
+      expect(mocked.promptAsync).not.toHaveBeenCalled();
+      if (outcome === "close") popup.close();
+      if (outcome === "logout") {
+        await auth.logout();
+        expect(popup.closed).toBe(true);
+      }
+      if (outcome === "discovery error") {
+        fail(new Error("Discovery unavailable"));
+        await expect(pending).rejects.toThrow("Discovery unavailable");
+      } else {
+        if (outcome === "complete") {
+          await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+            success: false,
+          });
+          expect(open).toHaveBeenCalledOnce();
+        }
+        finish({ url: new URL("https://example.kinde.com/oauth2/auth") });
+        await expect(pending).resolves.toMatchObject({
+          success: outcome === "complete",
+        });
+      }
+      if (outcome === "complete") {
+        expect(popup.document.head.append).toHaveBeenCalledWith({
+          tagName: "meta",
+          name: "viewport",
+          content: "width=device-width, initial-scale=1",
+        });
+        expect(mocked.promptAsync).toHaveBeenCalledExactlyOnceWith(
+          expect.anything(),
+          expect.objectContaining({
+            windowName: vi.mocked(window.open).mock.calls[0][1],
+          }),
+        );
+      } else {
+        expect(mocked.promptAsync).not.toHaveBeenCalled();
+      }
+      expect(popup.closed).toBe(true);
+    },
+  );
+
+  it.each(["ios", "android"] as const)(
+    "leaves %s step-up presentation to Expo",
+    async (os) => {
+      const { Platform } = await import("react-native");
+      const originalOS = Platform.OS;
+      Object.assign(Platform, { OS: os });
+      try {
+        const { auth } = await createProvider();
+        const open = vi.fn();
+        vi.stubGlobal("window", { open });
+        await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+          success: true,
+        });
+        expect(open).not.toHaveBeenCalled();
+        expect(mocked.promptAsync.mock.calls[0][1]).not.toHaveProperty(
+          "windowName",
+        );
+      } finally {
+        Object.assign(Platform, { OS: originalOS });
+      }
+    },
+  );
+
+  it("reports a blocked web popup without starting discovery or the auth prompt", async () => {
+    const { auth } = await createProvider();
+    vi.stubGlobal("window", { open: () => null });
+    await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+      success: false,
+    });
+    expect(mocked.stepUp).not.toHaveBeenCalled();
+    expect(mocked.promptAsync).not.toHaveBeenCalled();
+  });
+
   it("waits for the browser before locking and holds the lock through the refresh token write", async () => {
     const { withTokenSessionLock } = await import("@kinde/js-utils");
     const { auth, storage } = await createProvider();

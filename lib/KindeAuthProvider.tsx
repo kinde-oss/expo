@@ -139,9 +139,35 @@ const stepUpSessionEnded = (): LoginResponse => ({
   errorMessage: "The session ended before step-up completed.",
 });
 
+const renderVerificationLoadingPage = (doc: Document): void => {
+  doc.title = "Preparing verification";
+
+  const viewport = doc.createElement("meta");
+  viewport.name = "viewport";
+  viewport.content = "width=device-width, initial-scale=1";
+  doc.head.append(viewport);
+
+  const { body } = doc;
+  Object.assign(body.style, {
+    boxSizing: "border-box",
+    margin: "0",
+    minHeight: "100vh",
+    padding: "1.5rem",
+    display: "grid",
+    placeItems: "center",
+    textAlign: "center",
+    font: "600 1.25rem/1.5 system-ui, sans-serif",
+    overflowWrap: "anywhere",
+  });
+  // Follow the visible height on mobile; older browsers keep the vh fallback.
+  body.style.minHeight = "100dvh";
+  body.textContent = "Preparing verification…";
+};
+
 type AuthenticateOptions = Partial<LoginMethodParams> & {
   stepUpOptions?: StepUpOptions;
   stepUpLifetime?: StepUpLifetime;
+  webPopup?: { name: string; handle: Window };
   authTimeoutMs?: number;
   suppressCallbacks?: boolean;
   browserOptions?: KindeBrowserOptions;
@@ -225,6 +251,7 @@ export const KindeAuthProvider = ({
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const stepUpLifetimeRef = useRef<StepUpLifetime>({ ended: false });
+  const activeStepUpPopup = useRef<Window | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const redirectUri = makeRedirectUri();
 
@@ -291,6 +318,7 @@ export const KindeAuthProvider = ({
     const {
       stepUpOptions,
       stepUpLifetime,
+      webPopup,
       authTimeoutMs,
       suppressCallbacks,
       browserOptions,
@@ -373,6 +401,13 @@ export const KindeAuthProvider = ({
     }
 
     try {
+      if (webPopup && stepUpLifetime?.ended) return stepUpSessionEnded();
+      if (webPopup?.handle.closed) {
+        return {
+          success: false,
+          errorMessage: "Verification window was closed.",
+        };
+      }
       const promptAsync = request.promptAsync(
         {
           authorizationEndpoint: `${domain}/oauth2/auth`,
@@ -384,6 +419,7 @@ export const KindeAuthProvider = ({
             ...browserOptions,
           }),
           ...(stepUpUrl ? { url: stepUpUrl } : {}),
+          ...(webPopup ? { windowName: webPopup.name } : {}),
         },
       );
       const codeResponse = authTimeoutMs
@@ -707,13 +743,52 @@ export const KindeAuthProvider = ({
 
     const { acr: _acr, ...loginOptions } = options;
     const stepUpLifetime = stepUpLifetimeRef.current;
-    const response = await authenticate({
-      ...loginOptions,
-      stepUpOptions: options,
-      stepUpLifetime,
-      suppressCallbacks: true,
-      browserOptions,
-    });
+    let webPopup: AuthenticateOptions["webPopup"];
+    let response: LoginResponse;
+    try {
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        if (activeStepUpPopup.current) {
+          const inProgress = {
+            success: false,
+            errorMessage: "Verification is already in progress.",
+          } as const;
+          notifyLoginResponse(inProgress, AuthEvent.stepUp, null);
+          return inProgress;
+        }
+        // Reserve the window on the click. Expo targets its name once discovery finishes.
+        const name = `kinde-step-up-${randomUUID()}`;
+        const handle = window.open(
+          "about:blank",
+          name,
+          "popup,width=500,height=650",
+        );
+        if (!handle) {
+          const blocked = {
+            success: false,
+            errorMessage: "Verification window was blocked by the browser.",
+          } as const;
+          notifyLoginResponse(blocked, AuthEvent.stepUp, null);
+          return blocked;
+        }
+        webPopup = { name, handle };
+        activeStepUpPopup.current = handle;
+        renderVerificationLoadingPage(handle.document);
+      }
+      response = await authenticate({
+        ...loginOptions,
+        stepUpOptions: options,
+        stepUpLifetime,
+        webPopup,
+        suppressCallbacks: true,
+        browserOptions,
+      });
+    } finally {
+      if (webPopup) {
+        if (!webPopup.handle.closed) webPopup.handle.close();
+        if (activeStepUpPopup.current === webPopup.handle)
+          activeStepUpPopup.current = null;
+      }
+    }
     const user =
       response.success && !stepUpLifetime.ended ? await getUserProfile() : null;
     const finalResponse =
@@ -848,6 +923,8 @@ export const KindeAuthProvider = ({
       // Pending step-ups keep the ended object; new attempts get a fresh one.
       stepUpLifetimeRef.current.ended = true;
       stepUpLifetimeRef.current = { ended: false };
+      activeStepUpPopup.current?.close();
+      activeStepUpPopup.current = null;
       await storage.removeItems(StorageKeys.accessToken, StorageKeys.idToken);
       await clearPersistedRefreshToken(storage);
       setIsAuthenticated(false);
