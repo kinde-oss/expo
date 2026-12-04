@@ -160,6 +160,26 @@ describe("storage helpers", () => {
     expect(await storage.getSessionItem(StorageKeys.refreshToken)).toBeNull();
   });
 
+  it("clears the web refresh token even when active storage deletion fails", async () => {
+    const { localStorage } = installLocalStorageStub();
+    const storage = await createSessionStorage({
+      platformOS: "web",
+      windowObject: { localStorage },
+    });
+    await persistRefreshToken(storage, "refresh-token");
+    const deletionError = new Error("Active storage deletion failed.");
+    vi.spyOn(storage, "removeSessionItem").mockImplementationOnce(() => {
+      throw deletionError;
+    });
+
+    await expect(clearPersistedRefreshToken(storage)).rejects.toBe(
+      deletionError,
+    );
+    expect(
+      await getInsecureStorage()?.getSessionItem(StorageKeys.refreshToken),
+    ).toBeNull();
+  });
+
   it("persists refresh tokens to active storage when insecure storage is unavailable", async () => {
     const storage = await createSessionStorage({
       platformOS: "web",
