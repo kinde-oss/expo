@@ -15,7 +15,7 @@ const mockedSecureStore = vi.mocked(SecureStore);
 
 describe("ExpoSecureStore", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
   });
 
   it("round-trips a token value with setSessionItem and getSessionItem", async () => {
@@ -115,22 +115,34 @@ describe("ExpoSecureStore", () => {
     );
   });
 
-  it("waits for pending chunk writes before reporting a write failure", async () => {
+  it("cleans up orphaned chunks after a failed write batch settles", async () => {
     const store = new ExpoSecureStore();
     const chunkSize = Math.min(storageSettings.maxLength, 2048);
     const error = new Error("Chunk write failed");
+    const storedChunks = new Map<string, string>();
     let finishSecondWrite!: () => void;
     const secondWrite = new Promise<void>((resolve) => {
       finishSecondWrite = resolve;
     });
-    mockedSecureStore.getItemAsync.mockResolvedValueOnce(null);
+    mockedSecureStore.getItemAsync.mockImplementation(
+      async (key) => storedChunks.get(key) ?? null,
+    );
+    mockedSecureStore.deleteItemAsync.mockImplementation(async (key) => {
+      storedChunks.delete(key);
+    });
     mockedSecureStore.setItemAsync
+      .mockImplementation(async (key, value) => {
+        storedChunks.set(key, value);
+      })
       .mockRejectedValueOnce(error)
-      .mockReturnValueOnce(secondWrite);
+      .mockImplementationOnce(async (key, value) => {
+        await secondWrite;
+        storedChunks.set(key, value);
+      });
 
     const write = store.setSessionItem(
       StorageKeys.accessToken,
-      "a".repeat(chunkSize + 1),
+      "a".repeat(chunkSize) + "TAIL",
     );
     const onSettled = vi.fn();
     void write.then(onSettled, onSettled);
@@ -140,11 +152,15 @@ describe("ExpoSecureStore", () => {
         expect(mockedSecureStore.setItemAsync).toHaveBeenCalledTimes(2);
       });
       expect(onSettled).not.toHaveBeenCalled();
+      expect(mockedSecureStore.deleteItemAsync).not.toHaveBeenCalled();
     } finally {
       finishSecondWrite();
     }
 
     await expect(write).rejects.toBe(error);
+
+    await store.setSessionItem(StorageKeys.accessToken, "NEW");
+    expect(await store.getSessionItem(StorageKeys.accessToken)).toBe("NEW");
   });
 
   it("preserves empty-string chunks when reading and deleting", async () => {

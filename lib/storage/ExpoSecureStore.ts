@@ -69,25 +69,33 @@ export class ExpoSecureStore<
       itemValue,
       Math.min(storageSettings.maxLength, 2048),
     );
+    const chunkKeyPrefix = `${storageSettings.keyPrefix}${itemKey}`;
     const writes = await Promise.allSettled(
       chunks.map((splitValue, index) =>
-        expoSecureStore!.setItemAsync(
-          `${storageSettings.keyPrefix}${itemKey}${index}`,
-          splitValue,
-          {
-            // iOS: tokens must stay readable when the device is locked (e.g.
-            // a refresh firing right after lock), which the default
-            // WHEN_UNLOCKED accessibility forbids. THIS_DEVICE_ONLY keeps
-            // them out of backups so a restore onto another device never
-            // carries a live refresh token with it.
-            keychainAccessible:
-              expoSecureStore!.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-          },
-        ),
+        expoSecureStore!.setItemAsync(`${chunkKeyPrefix}${index}`, splitValue, {
+          // iOS: tokens must stay readable when the device is locked (e.g.
+          // a refresh firing right after lock), which the default
+          // WHEN_UNLOCKED accessibility forbids. THIS_DEVICE_ONLY keeps
+          // them out of backups so a restore onto another device never
+          // carries a live refresh token with it.
+          keychainAccessible:
+            expoSecureStore!.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+        }),
       ),
     );
     const failedWrite = writes.find((write) => write.status === "rejected");
     if (failedWrite) {
+      // A gap can hide later chunks from removeSessionItem().
+      const deletions = await Promise.allSettled(
+        chunks.map(async (_, index) =>
+          expoSecureStore!.deleteItemAsync(`${chunkKeyPrefix}${index}`),
+        ),
+      );
+      if (deletions.some((deletion) => deletion.status === "rejected")) {
+        console.warn(
+          "[Kinde] SecureStore chunk cleanup was incomplete after a failed write.",
+        );
+      }
       throw failedWrite.reason;
     }
     this.notifyListeners();
