@@ -1289,7 +1289,7 @@ describe("KindeAuthProvider token session lock", () => {
   });
 
   it.each(["login", "stepUp"] as const)(
-    "keeps the user signed out when logout overlaps the %s code exchange",
+    "clears and revokes the committed tokens when logout overlaps the %s code exchange",
     async (method) => {
       vi.useFakeTimers();
       const { auth, storage } = await createProvider(undefined, undefined, {
@@ -1300,6 +1300,10 @@ describe("KindeAuthProvider token session lock", () => {
         [StorageKeys.accessToken, "old-access-token"],
         [StorageKeys.refreshToken, "old-refresh-token"],
       ]);
+      storage.getSessionItem.mockImplementation(async (key) => {
+        const value = storedTokens.get(key);
+        return typeof value === "string" ? value : null;
+      });
       storage.setSessionItem.mockImplementation(async (key, value) => {
         storedTokens.set(key, value);
       });
@@ -1327,7 +1331,7 @@ describe("KindeAuthProvider token session lock", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(mocked.exchangeCodeAsync).toHaveBeenCalledOnce();
 
-      const logout = auth.logout();
+      const logout = auth.logout({ revokeToken: true });
       await vi.advanceTimersByTimeAsync(0);
       completeExchange(tokens);
 
@@ -1336,8 +1340,42 @@ describe("KindeAuthProvider token session lock", () => {
       await expect(logout).resolves.toEqual({ success: true });
       expect([...storedTokens]).toEqual([]);
       expect(mocked.setIsAuthenticated.mock.calls).toEqual([[true], [false]]);
+      expect(mocked.revokeAsync).toHaveBeenCalledTimes(2);
+      expect(mocked.revokeAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ token: tokens.accessToken }),
+        expect.any(Object),
+      );
+      expect(mocked.revokeAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ token: tokens.refreshToken }),
+        expect.any(Object),
+      );
     },
   );
+
+  it("revokes the captured refresh token when the access read and cleanup fail", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { auth, storage } = await createProvider();
+    storage.getSessionItem.mockImplementation(async (key) => {
+      if (key === StorageKeys.accessToken) {
+        throw new Error("Access token is unreadable.");
+      }
+      return key === StorageKeys.refreshToken ? "refresh-token" : null;
+    });
+    storage.removeItems.mockRejectedValueOnce(
+      new Error("Could not remove the local tokens."),
+    );
+
+    await expect(auth.logout({ revokeToken: true })).resolves.toEqual({
+      success: false,
+    });
+    expect(mocked.revokeAsync).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        token: "refresh-token",
+        tokenTypeHint: "refresh_token",
+      }),
+      expect.any(Object),
+    );
+  });
 
   it.each([1, 2])(
     "does not report step-up success after logout during profile read %i",

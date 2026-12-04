@@ -919,21 +919,18 @@ export const KindeAuthProvider = ({
         success: false,
       });
     }
+    let success = true;
+    let accessTokenToRevoke: string | null = null;
+    let refreshTokenToRevoke: string | null = null;
+
     const cleanup = async () => {
       // Pending step-ups keep the ended object; new attempts get a fresh one.
       stepUpLifetimeRef.current.ended = true;
       stepUpLifetimeRef.current = { ended: false };
       activeStepUpPopup.current?.close();
       activeStepUpPopup.current = null;
-      await storage.removeItems(StorageKeys.accessToken, StorageKeys.idToken);
-      await clearPersistedRefreshToken(storage);
-      setIsAuthenticated(false);
-    };
 
-    let success = true;
-
-    if (revokeToken && discovery?.revocationEndpoint) {
-      try {
+      if (revokeToken && discovery?.revocationEndpoint) {
         const [accessResult, refreshResult] = await Promise.allSettled([
           getAccessToken(),
           getPersistedRefreshToken(storage),
@@ -951,19 +948,29 @@ export const KindeAuthProvider = ({
           success = false;
         }
 
-        const currentAccess =
+        accessTokenToRevoke =
           accessResult.status === "fulfilled" ? accessResult.value : null;
-        const currentRefresh =
+        refreshTokenToRevoke =
           refreshResult.status === "fulfilled" ? refreshResult.value : null;
+      }
 
+      await storage.removeItems(StorageKeys.accessToken, StorageKeys.idToken);
+      await clearPersistedRefreshToken(storage);
+      setIsAuthenticated(false);
+    };
+
+    const revokeCapturedTokens = async () => {
+      if (!revokeToken || !discovery?.revocationEndpoint) return;
+
+      try {
         const revokePromises = [];
 
-        if (currentAccess) {
+        if (accessTokenToRevoke) {
           revokePromises.push(
             revokeAsync(
               {
                 clientId: config.clientId,
-                token: currentAccess,
+                token: accessTokenToRevoke,
                 tokenTypeHint: TokenTypeHint.AccessToken,
               },
               discovery,
@@ -971,12 +978,12 @@ export const KindeAuthProvider = ({
           );
         }
 
-        if (currentRefresh) {
+        if (refreshTokenToRevoke) {
           revokePromises.push(
             revokeAsync(
               {
                 clientId: config.clientId,
-                token: currentRefresh,
+                token: refreshTokenToRevoke,
                 tokenTypeHint: TokenTypeHint.RefreshToken,
               },
               discovery,
@@ -997,10 +1004,10 @@ export const KindeAuthProvider = ({
         console.error(err);
         success = false;
       }
-    }
+    };
 
     try {
-      await withTokenSessionLock(cleanup);
+      await withTokenSessionLock(cleanup).finally(revokeCapturedTokens);
       callbacks?.onEvent?.(AuthEvent.logout, {}, contextValue);
     } catch (err: unknown) {
       console.error(err);
