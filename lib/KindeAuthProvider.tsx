@@ -401,7 +401,7 @@ export const KindeAuthProvider = ({
     }
 
     try {
-      if (webPopup && stepUpLifetime?.ended) return stepUpSessionEnded();
+      if (stepUpLifetime?.ended) return stepUpSessionEnded();
       if (webPopup?.handle.closed) {
         return {
           success: false,
