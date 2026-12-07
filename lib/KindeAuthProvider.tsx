@@ -104,6 +104,7 @@ enum AuthEvent {
 
 const TOKEN_EXCHANGE_TIMEOUT_MS = 30_000;
 const TOKEN_VALIDATION_TIMEOUT_MS = 30_000;
+const STEP_UP_CLOCK_SKEW_SECONDS = 30;
 const SWITCH_ORG_SILENT_AUTH_TIMEOUT_MS = 30_000;
 const SWITCH_ORG_SILENT_AUTH_TIMEOUT_MESSAGE =
   "Organization switch timed out waiting for silent authentication. Your identity provider session may be stale.";
@@ -565,8 +566,8 @@ export const KindeAuthProvider = ({
               matchesFreshness =
                 typeof authTime === "number" &&
                 Number.isFinite(authTime) &&
-                authTime >= earliest &&
-                authTime <= now;
+                authTime >= earliest - STEP_UP_CLOCK_SKEW_SECONDS &&
+                authTime <= now + STEP_UP_CLOCK_SKEW_SECONDS;
             }
 
             if (!matchesAcr || !matchesFreshness) {

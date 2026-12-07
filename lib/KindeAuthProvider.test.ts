@@ -1735,19 +1735,22 @@ describe("KindeAuthProvider token session lock", () => {
   });
 
   it.each([
-    ["phr", 0, "mfa", 1005, false],
-    ["phr", 0, "phr", 999, false],
-    ["phr", 0, "phr", undefined, false],
-    ["phr", 0, "phr", 1005, true],
-    ["mfa", 0, "phr", 1005, true],
-    [undefined, 300, undefined, 709, false],
-    [undefined, 300, undefined, 710, true],
-    [undefined, undefined, undefined, undefined, true],
+    ["phr", 0, "mfa", 1005, false, 0],
+    ["phr", 0, "phr", 969, false, 0],
+    ["phr", 0, "phr", undefined, false, 0],
+    ["phr", 0, "phr", 1005, true, 0],
+    ["mfa", 0, "phr", 1005, true, 0],
+    ["phr", 0, "phr", 1000, true, 30],
+    ["phr", 0, "phr", 1010, true, -30],
+    ["phr", 0, "phr", 1041, false, 0],
+    [undefined, 300, undefined, 679, false, 0],
+    [undefined, 300, undefined, 680, true, 0],
+    [undefined, undefined, undefined, undefined, true, 0],
   ] as const)(
-    "validates step-up context before writing: %j %j %j %j → %j",
-    async (requiredAcr, sentMaxAge, acr, authTime, success) => {
+    "validates step-up context before writing: %j %j %j %j → %j (device offset: %is)",
+    async (requiredAcr, sentMaxAge, acr, authTime, success, deviceOffset) => {
       vi.useFakeTimers();
-      vi.setSystemTime(1_000_000);
+      vi.setSystemTime((1000 + deviceOffset) * 1000);
       vi.spyOn(console, "error").mockImplementation(() => {});
       const { auth, storage } = await createProvider();
       const url = new URL("https://example.kinde.com/oauth2/auth");
@@ -1765,7 +1768,7 @@ describe("KindeAuthProvider token session lock", () => {
         codeVerifier: "shared-verifier",
       });
       mocked.promptAsync.mockImplementationOnce(async () => {
-        vi.setSystemTime(1_010_000);
+        vi.setSystemTime((1010 + deviceOffset) * 1000);
         return authSuccessResult();
       });
       vi.mocked(jwtDecoder).mockReturnValueOnce({
