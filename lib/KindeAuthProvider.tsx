@@ -443,7 +443,7 @@ export const KindeAuthProvider = ({
           ])
         : await promptAsync;
 
-      if (codeResponse.type === "error") {
+      if (stepUpOptions && codeResponse.type === "error") {
         const { state } = codeResponse.params;
         if (state && state === request.state) {
           const authUrl = stepUpUrl ?? request.url;

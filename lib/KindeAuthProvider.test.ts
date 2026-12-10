@@ -2133,19 +2133,9 @@ describe("KindeAuthProvider callback errors", () => {
     },
   );
 
-  it.each<{
-    method: "login" | "register";
-    acrValues?: LoginMethodParams["acrValues"];
-    acr: "phr" | null;
-  }>([
-    { method: "login", acrValues: "phr", acr: "phr" },
-    { method: "login", acrValues: ["mfa", "phr"], acr: "phr" },
-    { method: "login", acrValues: ["phr", "mfa"], acr: "phr" },
-    { method: "register", acr: null },
-  ])(
-    "should report acr=$acr in the $method error for acrValues=$acrValues",
-    async ({ method, acrValues, acr }) => {
-      const { UnmetAuthenticationRequirementsError } = await import("./index");
+  it.each(["login", "register"] as const)(
+    "returns the existing failure result when %s cannot meet a requested context",
+    async (method) => {
       const { mapLoginMethodParamsForUrl } =
         await vi.importActual<typeof import("@kinde/js-utils")>(
           "@kinde/js-utils",
@@ -2153,16 +2143,31 @@ describe("KindeAuthProvider callback errors", () => {
       mocked.mapLoginMethodParamsForUrl.mockImplementationOnce(
         mapLoginMethodParamsForUrl,
       );
-      const { auth } = await createProvider();
+      const onError = vi.fn();
+      const { auth } = await createProvider({ onError });
       mocked.promptAsync.mockResolvedValueOnce(
         authOAuthErrorResult("unmet_authentication_requirements"),
       );
 
-      const result = auth[method]({ acrValues, maxAge: 0 });
-      await expect(result).rejects.toBeInstanceOf(
-        UnmetAuthenticationRequirementsError,
+      await expect(
+        auth[method]({ acrValues: "phr", maxAge: 0 }),
+      ).resolves.toEqual({
+        success: false,
+        errorMessage: "Unknown error",
+      });
+      expect(mocked.authRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          extraParams: expect.objectContaining({
+            acr_values: "phr",
+            max_age: "0",
+          }),
+        }),
       );
-      await expect(result).rejects.toMatchObject({ acr, maxAge: 0 });
+      expect(onError).toHaveBeenCalledExactlyOnceWith(
+        { error: "ERR_LOGIN", errorDescription: "Unknown error" },
+        {},
+        auth,
+      );
       expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
       expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
     },
@@ -2268,7 +2273,7 @@ describe("KindeAuthProvider switchOrg", () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it("rejects LoginRequiredError without interactive retry when silent auth requires login", async () => {
+  it("returns the existing failure without interactive retry when silent auth requires login", async () => {
     const onSuccess = vi.fn();
     const onEvent = vi.fn();
     const onError = vi.fn();
@@ -2277,16 +2282,16 @@ describe("KindeAuthProvider switchOrg", () => {
       authOAuthErrorResult("login_required"),
     );
 
-    const { switchOrg } = await createProvider({
+    const { auth, switchOrg } = await createProvider({
       onError,
       onEvent,
       onSuccess,
     });
 
-    const { LoginRequiredError } = await import("./index");
-    await expect(switchOrg("org_abc")).rejects.toBeInstanceOf(
-      LoginRequiredError,
-    );
+    await expect(switchOrg("org_abc")).resolves.toEqual({
+      success: false,
+      errorMessage: "Unknown error",
+    });
     expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
     expect(mocked.mapLoginMethodParamsForUrl).toHaveBeenCalledTimes(1);
     expect(mocked.mapLoginMethodParamsForUrl).toHaveBeenCalledWith(
@@ -2297,7 +2302,11 @@ describe("KindeAuthProvider switchOrg", () => {
     );
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onEvent).not.toHaveBeenCalled();
-    expect(onError).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledExactlyOnceWith(
+      { error: "ERR_LOGIN", errorDescription: "Unknown error" },
+      {},
+      auth,
+    );
     expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
   });
 
