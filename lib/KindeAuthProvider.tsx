@@ -165,10 +165,16 @@ const renderVerificationLoadingPage = (doc: Document): void => {
   body.textContent = "Preparing verification…";
 };
 
+type StepUpWebPopup = {
+  name: string;
+  handle: Window;
+  prompt?: ReturnType<AuthRequest["promptAsync"]>;
+};
+
 type AuthenticateOptions = Partial<LoginMethodParams> & {
   stepUpOptions?: StepUpOptions;
   stepUpLifetime?: StepUpLifetime;
-  webPopup?: { name: string; handle: Window };
+  webPopup?: StepUpWebPopup;
   authTimeoutMs?: number;
   suppressCallbacks?: boolean;
   browserOptions?: KindeBrowserOptions;
@@ -252,7 +258,7 @@ export const KindeAuthProvider = ({
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const stepUpLifetimeRef = useRef<StepUpLifetime>({ ended: false });
-  const activeStepUpPopup = useRef<Window | null>(null);
+  const activeStepUpPopup = useRef<StepUpWebPopup | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const redirectUri = makeRedirectUri();
 
@@ -424,6 +430,7 @@ export const KindeAuthProvider = ({
           ...(webPopup ? { windowName: webPopup.name } : {}),
         },
       );
+      if (webPopup) webPopup.prompt = promptAsync;
       const codeResponse = authTimeoutMs
         ? await Promise.race([
             promptAsync,
@@ -782,7 +789,11 @@ export const KindeAuthProvider = ({
     let response: LoginResponse;
     try {
       if (Platform.OS === "web" && typeof window !== "undefined") {
-        if (activeStepUpPopup.current) {
+        const activePopup = activeStepUpPopup.current;
+        if (
+          activePopup &&
+          (!activePopup.handle.closed || activePopup.prompt !== undefined)
+        ) {
           const inProgress = {
             success: false,
             errorMessage: "Verification is already in progress.",
@@ -806,7 +817,7 @@ export const KindeAuthProvider = ({
           return blocked;
         }
         webPopup = { name, handle };
-        activeStepUpPopup.current = handle;
+        activeStepUpPopup.current = webPopup;
         renderVerificationLoadingPage(handle.document);
       }
       response = await authenticate({
@@ -820,7 +831,7 @@ export const KindeAuthProvider = ({
     } finally {
       if (webPopup) {
         if (!webPopup.handle.closed) webPopup.handle.close();
-        if (activeStepUpPopup.current === webPopup.handle)
+        if (activeStepUpPopup.current === webPopup)
           activeStepUpPopup.current = null;
       }
     }
@@ -962,7 +973,7 @@ export const KindeAuthProvider = ({
       // Pending step-ups keep the ended object; new attempts get a fresh one.
       stepUpLifetimeRef.current.ended = true;
       stepUpLifetimeRef.current = { ended: false };
-      activeStepUpPopup.current?.close();
+      activeStepUpPopup.current?.handle.close();
       activeStepUpPopup.current = null;
 
       if (revokeToken && discovery?.revocationEndpoint) {

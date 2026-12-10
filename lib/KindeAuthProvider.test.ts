@@ -1130,22 +1130,24 @@ describe("KindeAuthProvider token session lock", () => {
     vi.restoreAllMocks();
   });
 
-  it.each(["complete", "close", "logout", "discovery error"] as const)(
+  const createStepUpPopup = () => ({
+    closed: false,
+    document: {
+      title: "",
+      head: { append: vi.fn() },
+      body: { style: {}, textContent: "" },
+      createElement: (tagName: string) => ({ tagName }),
+    },
+    close() {
+      this.closed = true;
+    },
+  });
+
+  it.each(["complete", "logout", "discovery error"] as const)(
     "reserves one named window during slow web step-up: %s",
     async (outcome) => {
       const { auth } = await createProvider();
-      const popup = {
-        closed: false,
-        document: {
-          title: "",
-          head: { append: vi.fn() },
-          body: { style: {}, textContent: "" },
-          createElement: (tagName: string) => ({ tagName }),
-        },
-        close() {
-          this.closed = true;
-        },
-      };
+      const popup = createStepUpPopup();
       const open = vi.fn(() => popup);
       vi.stubGlobal("window", { open });
       let finish!: (value: { url: URL }) => void;
@@ -1168,7 +1170,6 @@ describe("KindeAuthProvider token session lock", () => {
       );
       await vi.waitFor(() => expect(mocked.stepUp).toHaveBeenCalledOnce());
       expect(mocked.promptAsync).not.toHaveBeenCalled();
-      if (outcome === "close") popup.close();
       if (outcome === "logout") {
         await auth.logout();
         expect(popup.closed).toBe(true);
@@ -1206,6 +1207,84 @@ describe("KindeAuthProvider token session lock", () => {
       expect(popup.closed).toBe(true);
     },
   );
+
+  it("allows web step-up retry after closing the loading window", async () => {
+    const { auth } = await createProvider();
+    const firstPopup = createStepUpPopup();
+    const open = vi.fn(createStepUpPopup).mockReturnValueOnce(firstPopup);
+    vi.stubGlobal("window", { open });
+
+    let finishPreparation!: () => void;
+    const preparation = new Promise<void>((resolve) => {
+      finishPreparation = resolve;
+    });
+    const buildStepUpUrl = mocked.stepUp.getMockImplementation()!;
+    mocked.stepUp.mockImplementationOnce(async (...args) => {
+      await preparation;
+      return buildStepUpUrl(...args);
+    });
+
+    let finishPrompt!: (result: AuthSessionResult) => void;
+    mocked.promptAsync.mockReturnValue(
+      new Promise((resolve) => {
+        finishPrompt = resolve;
+      }),
+    );
+    const options = { acr: "mfa" } as const;
+    const first = auth.stepUp(options);
+    await vi.waitFor(() => expect(mocked.stepUp).toHaveBeenCalledOnce());
+    firstPopup.close();
+
+    const retry = auth.stepUp(options);
+    finishPreparation();
+    try {
+      expect(open).toHaveBeenCalledTimes(2);
+      await expect(first).resolves.toEqual({
+        success: false,
+        errorMessage: "Verification window was closed.",
+      });
+      // The first attempt's cleanup must not release the retry's reservation.
+      await expect(auth.stepUp(options)).resolves.toEqual({
+        success: false,
+        errorMessage: "Verification is already in progress.",
+      });
+    } finally {
+      finishPrompt(authSuccessResult());
+    }
+
+    await expect(retry).resolves.toMatchObject({ success: true });
+    expect(mocked.promptAsync).toHaveBeenCalledOnce();
+  });
+
+  it("blocks web step-up retry until the closed Expo prompt settles", async () => {
+    const { auth } = await createProvider();
+    const popup = createStepUpPopup();
+    const open = vi.fn(createStepUpPopup).mockReturnValueOnce(popup);
+    vi.stubGlobal("window", { open });
+
+    let finishPrompt!: (result: AuthSessionResult) => void;
+    mocked.promptAsync.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishPrompt = resolve;
+      }),
+    );
+    const options = { acr: "mfa" } as const;
+    const pending = auth.stepUp(options);
+    await vi.waitFor(() => expect(mocked.promptAsync).toHaveBeenCalledOnce());
+    popup.close();
+
+    const retry = auth.stepUp(options);
+    try {
+      expect(open).toHaveBeenCalledOnce();
+      await expect(retry).resolves.toEqual({
+        success: false,
+        errorMessage: "Verification is already in progress.",
+      });
+    } finally {
+      finishPrompt(userCancelledAuthResult());
+    }
+    await expect(pending).resolves.toMatchObject({ success: false });
+  });
 
   it.each(["ios", "android"] as const)(
     "leaves %s step-up presentation to Expo",
