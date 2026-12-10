@@ -1539,8 +1539,14 @@ describe("KindeAuthProvider token session lock", () => {
     },
   );
 
-  it("does not exchange a step-up code after logout while its browser is open", async () => {
+  it("waits for the web step-up prompt before hosted logout", async () => {
+    vi.useFakeTimers();
+    const { withTokenSessionLock } = await import("@kinde/js-utils");
     const { auth, storage } = await createProvider();
+    const popup = createStepUpPopup();
+    vi.stubGlobal("window", {
+      open: vi.fn(createStepUpPopup).mockReturnValueOnce(popup),
+    });
     let completePrompt!: (result: AuthSessionResult) => void;
     mocked.promptAsync.mockReturnValueOnce(
       new Promise((resolve) => {
@@ -1549,13 +1555,29 @@ describe("KindeAuthProvider token session lock", () => {
     );
 
     const stepUp = auth.stepUp({ acr: "mfa" });
+    let logout: ReturnType<typeof auth.logout>;
     try {
-      await vi.waitFor(() => expect(mocked.promptAsync).toHaveBeenCalledOnce());
-      await expect(auth.logout()).resolves.toEqual({ success: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocked.promptAsync).toHaveBeenCalledOnce();
+      logout = auth.logout();
+      const enterSessionLock = vi.fn(async () => undefined);
+      void withTokenSessionLock(enterSessionLock);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(popup.closed).toBe(true);
+      expect(storage.removeItems).toHaveBeenCalledWith(
+        StorageKeys.accessToken,
+        StorageKeys.idToken,
+      );
+      expect(mocked.setIsAuthenticated).toHaveBeenCalledWith(false);
+      expect(enterSessionLock).toHaveBeenCalledOnce();
+      expect(mocked.openAuthSessionAsync).not.toHaveBeenCalled();
     } finally {
       completePrompt(authSuccessResult());
     }
 
+    await expect(logout).resolves.toEqual({ success: true });
+    expect(mocked.openAuthSessionAsync).toHaveBeenCalledOnce();
     await expect(stepUp).resolves.toEqual({
       success: false,
       errorMessage: "The session ended before step-up completed.",

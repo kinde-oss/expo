@@ -968,13 +968,17 @@ export const KindeAuthProvider = ({
     let success = true;
     let accessTokenToRevoke: string | null = null;
     let refreshTokenToRevoke: string | null = null;
+    let closingStepUpPrompt: StepUpWebPopup["prompt"];
 
     const cleanup = async () => {
       // Pending step-ups keep the ended object; new attempts get a fresh one.
       stepUpLifetimeRef.current.ended = true;
       stepUpLifetimeRef.current = { ended: false };
-      activeStepUpPopup.current?.handle.close();
-      activeStepUpPopup.current = null;
+      const popup = activeStepUpPopup.current;
+      closingStepUpPrompt = popup?.prompt;
+      popup?.handle.close();
+      // Keep a started prompt visible to other logouts until step-up cleans up.
+      if (!closingStepUpPrompt) activeStepUpPopup.current = null;
 
       if (revokeToken && discovery?.revocationEndpoint) {
         const [accessResult, refreshResult] = await Promise.allSettled([
@@ -1061,6 +1065,8 @@ export const KindeAuthProvider = ({
     }
 
     try {
+      // Wait outside the token lock; a rejected prompt must not stop logout.
+      if (closingStepUpPrompt) await closingStepUpPrompt.catch(() => undefined);
       await performRemoteLogout({
         discovery,
         redirectUri,
