@@ -816,6 +816,52 @@ describe("KindeAuthProvider step-up consumer API", () => {
     );
   });
 
+  it("discards authentication context reads that finish after logout", async () => {
+    const { auth } = await createProvider(
+      undefined,
+      {},
+      { isAuthenticated: true },
+    );
+    const requirement = { acr: "mfa", maxAge: 300 } as const;
+    const oldContext: AuthenticationContext = {
+      acr: "mfa",
+      amr: ["pwd", "totp"],
+      authTime: Math.floor(Date.now() / 1000) - 30,
+    };
+    let finishReads!: () => void;
+    const discovery = new Promise<void>((resolve) => {
+      finishReads = resolve;
+    });
+    mocked.getAuthenticationContext.mockImplementationOnce(async () => {
+      await discovery;
+      return oldContext;
+    });
+    mocked.hasAuthenticationContext.mockImplementationOnce(async () => {
+      await discovery;
+      return true;
+    });
+
+    const context = auth.getAuthenticationContext();
+    let matches: Promise<boolean>;
+    try {
+      await vi.waitFor(() =>
+        expect(mocked.getAuthenticationContext).toHaveBeenCalledOnce(),
+      );
+      matches = auth.hasAuthenticationContext(requirement);
+      await vi.waitFor(() =>
+        expect(mocked.hasAuthenticationContext).toHaveBeenCalledOnce(),
+      );
+      await expect(auth.logout()).resolves.toEqual({ success: true });
+    } finally {
+      finishReads();
+    }
+
+    await expect(Promise.all([context, matches])).resolves.toEqual([
+      null,
+      false,
+    ]);
+  });
+
   it("checks step-up support for the configured provider domain", async () => {
     const domain = "https://tenant.kinde.com";
     mocked.isStepUpSupported.mockResolvedValueOnce(false);

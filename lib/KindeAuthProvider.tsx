@@ -1170,12 +1170,16 @@ export const KindeAuthProvider = ({
       register,
       stepUp,
       getAuthenticationContext: async () => {
+        const lifetime = stepUpLifetimeRef.current;
         const { getAuthenticationContext } = await import("@kinde/js-utils");
-        return getAuthenticationContext(domain);
+        const context = await getAuthenticationContext(domain);
+        return lifetime.ended ? null : context;
       },
       hasAuthenticationContext: async (requirement) => {
+        const lifetime = stepUpLifetimeRef.current;
         const { hasAuthenticationContext } = await import("@kinde/js-utils");
-        return hasAuthenticationContext(requirement, domain);
+        const matches = await hasAuthenticationContext(requirement, domain);
+        return lifetime.ended ? false : matches;
       },
       isStepUpSupported: async () => {
         const { isStepUpSupported } = await import("@kinde/js-utils");
