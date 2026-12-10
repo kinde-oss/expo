@@ -1,8 +1,23 @@
 import * as React from "react";
-import type { AuthSessionResult } from "expo-auth-session";
+import type {
+  AuthError,
+  AuthRequestConfig,
+  AuthRequestPromptOptions,
+  AuthSessionResult,
+  TokenResponse,
+} from "expo-auth-session";
+import {
+  StorageKeys,
+  type AuthenticationContext,
+  type AuthenticationContextRequirement,
+  type LoginMethodParams,
+  type SessionManager,
+} from "@kinde/js-utils";
+import { jwtDecoder } from "@kinde/jwt-decoder";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { KindeAuthProvider } from "./KindeAuthProvider";
-import type { UserProfile } from "./types";
+import type { StepUpOptions, UserProfile } from "./types";
+import type { KindeAuthHook } from "./useKindeAuth";
 
 type ProviderCallbacks = NonNullable<
   Parameters<typeof KindeAuthProvider>[0]["callbacks"]
@@ -18,34 +33,91 @@ const authSuccessResult = (
   authentication: null,
 });
 
-const silentAuthOAuthErrorResult = (): AuthSessionResult => ({
-  type: "error",
-  params: {
-    error: "login_required",
-    error_description: "Silent authentication requires user interaction",
-  },
-  url: "kinde://redirect?error=login_required&error_description=Silent%20authentication%20requires%20user%20interaction",
-  errorCode: "login_required",
-  authentication: null,
-});
+const authOAuthErrorResult = (
+  code: string,
+  params: Record<string, string> = {},
+): AuthSessionResult => {
+  const callbackParams = {
+    error: code,
+    error_description: "Extra verification could not be completed",
+    state: "expo-state",
+    ...params,
+  };
+  const error: AuthError = Object.assign(
+    new Error(callbackParams.error_description),
+    {
+      name: "AuthError",
+      code,
+      description: callbackParams.error_description,
+      params: callbackParams,
+      state: callbackParams.state,
+    },
+  );
+
+  return {
+    type: "error",
+    error,
+    params: callbackParams,
+    url: `kinde://redirect?${new URLSearchParams(callbackParams)}`,
+    errorCode: null,
+    authentication: null,
+  };
+};
 
 const userCancelledAuthResult = (): AuthSessionResult => ({
   type: "cancel",
 });
 
+const GENERATED_STEP_UP_NONCE = "2e53b83c-a7ad-4d7f-a83c-df251f9f721e";
+
 const mocked = vi.hoisted(() => ({
+  authRequest: vi.fn(),
   clearInsecureStorage: vi.fn(),
-  exchangeCodeAsync: vi.fn(async () => ({
-    accessToken: "access-token",
-    idToken: "id-token",
+  clearRefreshTimer: vi.fn(),
+  setIsAuthenticated: vi.fn(),
+  getAuthenticationContext: vi.fn(
+    async (_domain: string): Promise<AuthenticationContext | null> => null,
+  ),
+  getAuthRequestConfigAsync: vi.fn(async () => ({
+    state: "expo-state",
+    codeChallenge: "expo-challenge",
+    codeChallengeMethod: "S256" as const,
   })),
-  getInsecureStorage: vi.fn(() => null),
+  hasAuthenticationContext: vi.fn(
+    async (_requirement: AuthenticationContextRequirement, _domain: string) =>
+      false,
+  ),
+  isStepUpSupported: vi.fn(async (_domain: string) => true),
+  stepUp: vi.fn(async (_domain: string, _options: unknown) => ({
+    url: new URL(
+      "https://example.kinde.com/oauth2/auth?acr_values=mfa&state=expo-state",
+    ),
+    state: "expo-state",
+    nonce: "shared-nonce",
+    codeChallenge: "expo-challenge",
+    codeVerifier: "shared-verifier",
+  })),
+  exchangeCodeAsync: vi.fn(
+    async (): Promise<
+      Partial<Pick<TokenResponse, "accessToken" | "idToken" | "refreshToken">>
+    > => ({
+      accessToken: "access-token",
+      idToken: "id-token",
+    }),
+  ),
+  getInsecureStorage: vi.fn<() => SessionManager | null>(() => null),
   getUserProfile: vi.fn(async (): Promise<UserProfile | null> => null),
   makeRedirectUri: vi.fn(() => "kinde://redirect"),
-  mapLoginMethodParamsForUrl: vi.fn(() => ({})),
+  mapLoginMethodParamsForUrl: vi.fn(
+    (_options: Partial<LoginMethodParams>) => ({}),
+  ),
   maybeCompleteAuthSession: vi.fn(),
-  promptAsync: vi.fn(async (): Promise<AuthSessionResult> =>
-    authSuccessResult(),
+  randomUUID: vi.fn(() => GENERATED_STEP_UP_NONCE),
+  promptAsync: vi.fn(
+    async (
+      _discovery: unknown,
+      _options: AuthRequestPromptOptions,
+    ): Promise<AuthSessionResult> => authSuccessResult(),
   ),
   openAuthSessionAsync: vi.fn(async (url: string) => ({
     type: "success" as const,
@@ -70,22 +142,58 @@ vi.mock("react", async () => {
   return {
     ...actual,
     useCallback: vi.fn((callback) => callback),
+    useContext: vi.fn(),
     useEffect: vi.fn(),
     useMemo: vi.fn((factory) => factory()),
+    useRef: vi.fn((initialValue) => ({ current: initialValue })),
     useState: vi.fn(),
   };
 });
 
 vi.mock("expo-auth-session", () => ({
   AuthRequest: class {
+    state = "expo-state";
+    url: string | null = null;
     codeVerifier: string | undefined;
 
-    constructor(_config: unknown) {}
+    constructor(private readonly config: AuthRequestConfig) {
+      mocked.authRequest(config);
+    }
 
-    async promptAsync(...args: unknown[]) {
-      return mocked.promptAsync(
-        ...(args as Parameters<typeof mocked.promptAsync>),
-      );
+    async makeAuthUrlAsync({
+      authorizationEndpoint,
+    }: {
+      authorizationEndpoint: string;
+    }) {
+      const params = new URLSearchParams({
+        ...this.config.extraParams,
+        client_id: this.config.clientId,
+        redirect_uri: this.config.redirectUri,
+        response_type: this.config.responseType ?? "code",
+        state: this.state,
+        code_challenge: "expo-challenge",
+        code_challenge_method: "S256",
+      });
+      if (this.config.scopes?.length) {
+        params.set("scope", this.config.scopes.join(" "));
+      }
+      this.url = `${authorizationEndpoint}?${params}`;
+      return this.url;
+    }
+
+    async getAuthRequestConfigAsync() {
+      this.codeVerifier = "expo-verifier";
+      return mocked.getAuthRequestConfigAsync();
+    }
+
+    async promptAsync(
+      discovery: { authorizationEndpoint: string },
+      options: AuthRequestPromptOptions,
+    ) {
+      if (!options.url && !this.url) {
+        await this.makeAuthUrlAsync(discovery);
+      }
+      return mocked.promptAsync(discovery, options);
     }
   },
   exchangeCodeAsync: mocked.exchangeCodeAsync,
@@ -96,6 +204,8 @@ vi.mock("expo-auth-session", () => ({
     RefreshToken: "refresh_token",
   },
 }));
+
+vi.mock("expo-crypto", () => ({ randomUUID: mocked.randomUUID }));
 
 vi.mock("expo-web-browser", () => ({
   maybeCompleteAuthSession: mocked.maybeCompleteAuthSession,
@@ -114,7 +224,11 @@ vi.mock("@kinde/jwt-validator", () => ({
 }));
 
 vi.mock("@kinde/jwt-decoder", () => ({
-  jwtDecoder: vi.fn(),
+  jwtDecoder: vi.fn(() => ({
+    nonce: GENERATED_STEP_UP_NONCE,
+    acr: "mfa",
+    auth_time: Math.floor(Date.now() / 1000),
+  })),
 }));
 
 vi.mock("base-64", () => ({
@@ -136,57 +250,88 @@ vi.mock("./storage/ExpoSecureStore", () => ({
   ),
 }));
 
-vi.mock("@kinde/js-utils", () => ({
-  PortalPage: {
-    profile: "profile",
-  },
-  PromptTypes: {
-    create: "create",
-    login: "login",
-    none: "none",
-  },
-  RefreshType: {
-    cookie: 1,
-    refreshToken: 0,
-  },
-  StorageKeys: {
-    accessToken: "access_token",
-    idToken: "id_token",
-    refreshToken: "refresh_token",
-  },
-  generatePortalUrl: vi.fn(async () => ({
-    url: new URL("https://example.com"),
-  })),
-  getClaim: vi.fn(),
-  getClaims: vi.fn(),
-  getCurrentOrganization: vi.fn(),
-  getFlag: vi.fn(),
-  getInsecureStorage: mocked.getInsecureStorage,
-  getRoles: vi.fn(),
-  getUserOrganizations: vi.fn(),
-  getUserProfile: mocked.getUserProfile,
-  mapLoginMethodParamsForUrl: mocked.mapLoginMethodParamsForUrl,
-  LocalStorage: class {},
-  MemoryStorage: class {},
-  refreshToken: mocked.refreshToken,
-  clearInsecureStorage: mocked.clearInsecureStorage,
-  setActiveStorage: vi.fn(),
-  setInsecureStorage: mocked.setInsecureStorage,
-  setRefreshTimer: mocked.setRefreshTimer,
-  storageSettings: mocked.storageSettings,
-}));
+vi.mock("expo-secure-store", () => {
+  const values = new Map<string, string>();
+  return {
+    async getItemAsync(key: string) {
+      return values.get(key) ?? null;
+    },
+    async setItemAsync(key: string, value: string) {
+      values.set(key, value);
+    },
+    async deleteItemAsync(key: string) {
+      values.delete(key);
+    },
+    AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: "AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY",
+  };
+});
 
-const configureProviderState = (storage: {
-  getSessionItem: ReturnType<typeof vi.fn>;
-  removeSessionItem: ReturnType<typeof vi.fn>;
-  removeItems: ReturnType<typeof vi.fn>;
-  setSessionItem: ReturnType<typeof vi.fn>;
-}) => {
+vi.mock("@kinde/js-utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@kinde/js-utils")>();
+
+  return {
+    UnmetAuthenticationRequirementsError:
+      actual.UnmetAuthenticationRequirementsError,
+    LoginRequiredError: actual.LoginRequiredError,
+    PortalPage: {
+      profile: "profile",
+    },
+    PromptTypes: {
+      create: "create",
+      login: "login",
+      none: "none",
+    },
+    RefreshType: {
+      cookie: 1,
+      refreshToken: 0,
+    },
+    StorageKeys: actual.StorageKeys,
+    generatePortalUrl: vi.fn(async () => ({
+      url: new URL("https://example.com"),
+    })),
+    getAuthenticationContext: mocked.getAuthenticationContext,
+    hasAuthenticationContext: mocked.hasAuthenticationContext,
+    isStepUpSupported: mocked.isStepUpSupported,
+    stepUp: mocked.stepUp,
+    getClaim: vi.fn(),
+    getClaims: vi.fn(),
+    getCurrentOrganization: vi.fn(),
+    getFlag: vi.fn(),
+    getInsecureStorage: mocked.getInsecureStorage,
+    getRoles: vi.fn(),
+    getUserOrganizations: vi.fn(),
+    getUserProfile: mocked.getUserProfile,
+    mapLoginMethodParamsForUrl: mocked.mapLoginMethodParamsForUrl,
+    LocalStorage: class {},
+    MemoryStorage: class {},
+    refreshToken: mocked.refreshToken,
+    clearInsecureStorage: mocked.clearInsecureStorage,
+    clearRefreshTimer: mocked.clearRefreshTimer,
+    setActiveStorage: vi.fn(),
+    setInsecureStorage: mocked.setInsecureStorage,
+    setRefreshTimer: mocked.setRefreshTimer,
+    SessionBase: actual.SessionBase,
+    splitString: actual.splitString,
+    storageSettings: Object.assign(mocked.storageSettings, {
+      keyPrefix: actual.storageSettings.keyPrefix,
+      maxLength: actual.storageSettings.maxLength,
+    }),
+    withTokenSessionLock: vi.fn(actual.withTokenSessionLock),
+  };
+});
+
+const configureProviderState = (
+  storage: Pick<
+    SessionManager,
+    "getSessionItem" | "removeSessionItem" | "removeItems" | "setSessionItem"
+  >,
+  isAuthenticated = false,
+) => {
   const useStateMock = React.useState as unknown as ReturnType<typeof vi.fn>;
 
   useStateMock.mockReset();
   useStateMock
-    .mockImplementationOnce(() => [false, vi.fn()])
+    .mockImplementationOnce(() => [isAuthenticated, mocked.setIsAuthenticated])
     .mockImplementationOnce(() => [true, vi.fn()])
     .mockImplementationOnce(() => [storage, vi.fn()])
     .mockImplementationOnce(() => [true, vi.fn()]);
@@ -198,20 +343,32 @@ const mockUser: UserProfile = {
 };
 
 const createStorage = () => ({
-  getSessionItem: vi.fn(async () => null),
-  removeSessionItem: vi.fn(async () => undefined),
-  removeItems: vi.fn(async () => undefined),
-  setSessionItem: vi.fn(async () => undefined),
+  getSessionItem: vi.fn<(key: StorageKeys) => Promise<string | null>>(
+    async () => null,
+  ),
+  removeSessionItem: vi.fn<(key: StorageKeys) => Promise<void>>(
+    async () => undefined,
+  ),
+  removeItems: vi.fn<(...keys: StorageKeys[]) => Promise<void>>(
+    async () => undefined,
+  ),
+  setSessionItem: vi.fn<(key: StorageKeys, value: unknown) => Promise<void>>(
+    async () => undefined,
+  ),
 });
 
-const createProvider = async (callbacks?: {
-  onError?: ReturnType<typeof vi.fn>;
-  onEvent?: ReturnType<typeof vi.fn>;
-  onSuccess?: ReturnType<typeof vi.fn>;
-}) => {
+const createProvider = async (
+  callbacks?: {
+    onError?: ReturnType<typeof vi.fn>;
+    onEvent?: ReturnType<typeof vi.fn>;
+    onSuccess?: ReturnType<typeof vi.fn>;
+  },
+  config: Partial<Parameters<typeof KindeAuthProvider>[0]["config"]> = {},
+  { isAuthenticated = false }: { isAuthenticated?: boolean } = {},
+) => {
   const storage = createStorage();
 
-  configureProviderState(storage);
+  configureProviderState(storage, isAuthenticated);
 
   const { KindeAuthProvider } = await import("./KindeAuthProvider");
   const providerElement = KindeAuthProvider({
@@ -220,23 +377,16 @@ const createProvider = async (callbacks?: {
     config: {
       clientId: "client-id",
       domain: "https://example.kinde.com",
+      ...config,
     },
   });
+  const auth = (providerElement as { props: { value: KindeAuthHook } }).props
+    .value;
 
   return {
     storage,
-    switchOrg: (
-      providerElement as {
-        props: {
-          value: {
-            switchOrg: (
-              orgCode: string,
-              options?: { redirectURL?: string },
-            ) => Promise<unknown>;
-          };
-        };
-      }
-    ).props.value.switchOrg,
+    auth,
+    switchOrg: auth.switchOrg,
   };
 };
 
@@ -318,10 +468,12 @@ describe("KindeAuthProvider Expo SDK 56 migration", () => {
 
     expect(storage.setSessionItem).toHaveBeenCalledTimes(2);
     expect(storage.setSessionItem).not.toHaveBeenCalledWith(
-      "refresh_token",
+      StorageKeys.refreshToken,
       expect.anything(),
     );
-    expect(storage.removeSessionItem).toHaveBeenCalledWith("refresh_token");
+    expect(storage.removeSessionItem).toHaveBeenCalledWith(
+      StorageKeys.refreshToken,
+    );
     expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
   });
 
@@ -368,8 +520,8 @@ describe("KindeAuthProvider Expo SDK 56 migration", () => {
   it("revokes tokens and performs hosted logout when revokeToken is requested", async () => {
     const storage = {
       getSessionItem: vi.fn(async (key: string) => {
-        if (key === "access_token") return "access-token";
-        if (key === "refresh_token") return "refresh-token";
+        if (key === StorageKeys.accessToken) return "access-token";
+        if (key === StorageKeys.refreshToken) return "refresh-token";
         return null;
       }),
       removeSessionItem: vi.fn(async () => undefined),
@@ -437,7 +589,7 @@ describe("KindeAuthProvider Expo SDK 56 migration", () => {
   it("forwards config.browserOptions to the hosted logout auth session", async () => {
     const storage = {
       getSessionItem: vi.fn(async (key: string) =>
-        key === "access_token" ? "access-token" : null,
+        key === StorageKeys.accessToken ? "access-token" : null,
       ),
       removeSessionItem: vi.fn(async () => undefined),
       removeItems: vi.fn(async () => undefined),
@@ -556,7 +708,7 @@ describe("KindeAuthProvider Expo SDK 56 migration", () => {
   it("lets a per-call browserOptions override the logout default", async () => {
     const storage = {
       getSessionItem: vi.fn(async (key: string) =>
-        key === "access_token" ? "access-token" : null,
+        key === StorageKeys.accessToken ? "access-token" : null,
       ),
       removeSessionItem: vi.fn(async () => undefined),
       removeItems: vi.fn(async () => undefined),
@@ -596,6 +748,1477 @@ describe("KindeAuthProvider Expo SDK 56 migration", () => {
       "kinde://redirect",
       { preferEphemeralSession: true },
     );
+  });
+});
+
+describe("KindeAuthProvider step-up consumer API", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    mocked.getInsecureStorage.mockReturnValue(null);
+    mocked.storageSettings.useInsecureForRefreshToken = false;
+    mocked.getUserProfile.mockResolvedValue(mockUser);
+    mocked.promptAsync.mockResolvedValue(authSuccessResult());
+    mocked.getAuthenticationContext.mockResolvedValue(null);
+    mocked.hasAuthenticationContext.mockResolvedValue(false);
+    mocked.isStepUpSupported.mockResolvedValue(true);
+  });
+
+  it("exposes step-up and authentication-context methods through useKindeAuth", async () => {
+    const { auth } = await createProvider();
+    const { KindeAuthContext } = await import("./KindeAuthProvider");
+    const { useKindeAuth } = await import("./useKindeAuth");
+    vi.mocked(React.useContext).mockReturnValue(auth);
+
+    expect(useKindeAuth()).toBe(auth);
+    expect(React.useContext).toHaveBeenCalledWith(KindeAuthContext);
+    expect(auth).toEqual(
+      expect.objectContaining({
+        stepUp: expect.any(Function),
+        getAuthenticationContext: expect.any(Function),
+        hasAuthenticationContext: expect.any(Function),
+        isStepUpSupported: expect.any(Function),
+      }),
+    );
+  });
+
+  it("reads authentication context for the configured provider domain", async () => {
+    const domain = "https://tenant.kinde.com";
+    const context: AuthenticationContext = {
+      acr: "mfa",
+      amr: ["pwd", "otp"],
+      authTime: 1_700_000_000,
+    };
+    mocked.getAuthenticationContext.mockResolvedValueOnce(context);
+    const { auth } = await createProvider(undefined, { domain });
+
+    await expect(auth.getAuthenticationContext()).resolves.toBe(context);
+
+    expect(mocked.getAuthenticationContext).toHaveBeenCalledTimes(1);
+    expect(mocked.getAuthenticationContext).toHaveBeenCalledWith(domain);
+  });
+
+  it("forwards the authentication-context requirement and configured domain", async () => {
+    const domain = "https://tenant.kinde.com";
+    const requirement: AuthenticationContextRequirement = {
+      acr: "phr",
+      maxAge: 0,
+    };
+    mocked.hasAuthenticationContext.mockResolvedValueOnce(true);
+    const { auth } = await createProvider(undefined, { domain });
+
+    await expect(auth.hasAuthenticationContext(requirement)).resolves.toBe(
+      true,
+    );
+    expect(mocked.hasAuthenticationContext).toHaveBeenCalledWith(
+      requirement,
+      domain,
+    );
+  });
+
+  it("discards authentication context reads that finish after logout", async () => {
+    const { auth } = await createProvider(
+      undefined,
+      {},
+      { isAuthenticated: true },
+    );
+    const requirement = { acr: "mfa", maxAge: 300 } as const;
+    const oldContext: AuthenticationContext = {
+      acr: "mfa",
+      amr: ["pwd", "totp"],
+      authTime: Math.floor(Date.now() / 1000) - 30,
+    };
+    let finishReads!: () => void;
+    const discovery = new Promise<void>((resolve) => {
+      finishReads = resolve;
+    });
+    mocked.getAuthenticationContext.mockImplementationOnce(async () => {
+      await discovery;
+      return oldContext;
+    });
+    mocked.hasAuthenticationContext.mockImplementationOnce(async () => {
+      await discovery;
+      return true;
+    });
+
+    const context = auth.getAuthenticationContext();
+    let matches: Promise<boolean>;
+    try {
+      await vi.waitFor(() =>
+        expect(mocked.getAuthenticationContext).toHaveBeenCalledOnce(),
+      );
+      matches = auth.hasAuthenticationContext(requirement);
+      await vi.waitFor(() =>
+        expect(mocked.hasAuthenticationContext).toHaveBeenCalledOnce(),
+      );
+      await expect(auth.logout()).resolves.toEqual({ success: true });
+    } finally {
+      finishReads();
+    }
+
+    await expect(Promise.all([context, matches])).resolves.toEqual([
+      null,
+      false,
+    ]);
+  });
+
+  it("checks step-up support for the configured provider domain", async () => {
+    const domain = "https://tenant.kinde.com";
+    mocked.isStepUpSupported.mockResolvedValueOnce(false);
+    const { auth } = await createProvider(undefined, { domain });
+
+    await expect(auth.isStepUpSupported()).resolves.toBe(false);
+    expect(mocked.isStepUpSupported).toHaveBeenCalledWith(domain);
+  });
+
+  it("warms web step-up discovery before the first click", async () => {
+    const domain = "https://slow-discovery.kinde.test";
+    const { isStepUpSupported, stepUp } =
+      await vi.importActual<typeof import("@kinde/js-utils")>(
+        "@kinde/js-utils",
+      );
+    let finishDiscovery!: (response: Response) => void;
+    const discovery = new Promise<Response>((resolve) => {
+      finishDiscovery = resolve;
+    });
+    const discoveryResponse = Response.json({ acr_values_supported: ["mfa"] });
+    const fetchDiscovery = vi.fn(() => discovery);
+    vi.stubGlobal("fetch", fetchDiscovery);
+
+    try {
+      mocked.isStepUpSupported.mockImplementation(isStepUpSupported);
+      vi.mocked(React.useEffect).mockImplementationOnce((effect) => {
+        effect();
+      });
+      const { auth } = await createProvider(undefined, { domain });
+      expect(fetchDiscovery).toHaveBeenCalledTimes(1);
+      expect(mocked.promptAsync).not.toHaveBeenCalled();
+
+      const ready = auth.isStepUpSupported();
+      finishDiscovery(discoveryResponse);
+      await expect(ready).resolves.toBe(true);
+
+      mocked.stepUp.mockImplementationOnce((issuer, options) =>
+        stepUp(issuer, options as Parameters<typeof stepUp>[1]),
+      );
+      mocked.promptAsync.mockResolvedValueOnce(userCancelledAuthResult());
+      await auth.stepUp({ acr: "mfa" });
+
+      expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
+      expect(fetchDiscovery).toHaveBeenCalledTimes(1);
+    } finally {
+      finishDiscovery(discoveryResponse);
+      mocked.isStepUpSupported.mockReset();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("builds the step-up URL with provider settings and Expo state, nonce, and PKCE", async () => {
+    const { auth } = await createProvider(undefined, {
+      domain: "https://tenant.kinde.com",
+      clientId: "step-up-client",
+      scopes: "openid profile email",
+    });
+    const options: StepUpOptions = {
+      acr: "phr",
+      maxAge: 0,
+      redirectURL: "kinde://step-up",
+      orgCode: "org_abc",
+      scope: ["email"] as LoginMethodParams["scope"],
+      hasSuccessPage: false,
+    };
+
+    await auth.stepUp(options);
+
+    expect(mocked.authRequest).toHaveBeenCalledTimes(1);
+    expect(mocked.authRequest).toHaveBeenCalledWith({
+      clientId: "step-up-client",
+      redirectUri: "kinde://step-up",
+      scopes: ["openid", "profile", "email"],
+      extraParams: { has_success_page: "true" },
+    });
+    expect(mocked.getAuthRequestConfigAsync).toHaveBeenCalledTimes(1);
+    expect(mocked.randomUUID).toHaveBeenCalledTimes(1);
+    expect(mocked.stepUp).toHaveBeenCalledTimes(1);
+    expect(mocked.stepUp).toHaveBeenCalledWith("https://tenant.kinde.com", {
+      ...options,
+      clientId: "step-up-client",
+      scope: ["openid", "profile", "email"],
+      hasSuccessPage: true,
+      state: "expo-state",
+      nonce: GENERATED_STEP_UP_NONCE,
+      codeChallenge: "expo-challenge",
+      codeChallengeMethod: "S256",
+    });
+    expect(mocked.mapLoginMethodParamsForUrl).toHaveBeenCalledTimes(1);
+    expect(mocked.mapLoginMethodParamsForUrl).toHaveBeenCalledWith({
+      maxAge: 0,
+      redirectURL: "kinde://step-up",
+      orgCode: "org_abc",
+      scope: ["email"],
+      hasSuccessPage: false,
+    });
+  });
+
+  it("preserves default scopes over per-call scopes when none are configured", async () => {
+    const { auth } = await createProvider();
+    const expectedScopes = ["openid", "profile", "email", "offline"];
+
+    await auth.stepUp({
+      acr: "mfa",
+      scope: ["email"] as LoginMethodParams["scope"],
+    });
+
+    expect(mocked.authRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ scopes: expectedScopes }),
+    );
+    expect(mocked.stepUp).toHaveBeenCalledWith(
+      "https://example.kinde.com",
+      expect.objectContaining({ scope: expectedScopes }),
+    );
+  });
+
+  it("preserves step-up parameters but uses Expo's request fields in the browser URL", async () => {
+    const { auth } = await createProvider();
+    const authorizationEndpoint = "https://example.kinde.com/oauth2/auth";
+    const redirectUri = "kinde://step-up/";
+    const sharedParams = new URLSearchParams({
+      client_id: "previous-client",
+      redirect_uri: "kinde://previous",
+      response_type: "token",
+      state: "previous-state",
+      code_challenge: "previous-challenge",
+      code_challenge_method: "plain",
+      scope: "email",
+      has_success_page: "false",
+      acr_values: "mfa",
+      max_age: "0",
+      lang: "fr",
+    });
+    mocked.stepUp.mockResolvedValueOnce({
+      url: new URL(`${authorizationEndpoint}?${sharedParams}`),
+      state: "previous-state",
+      nonce: "shared-nonce",
+      codeChallenge: "previous-challenge",
+      codeVerifier: "shared-verifier",
+    });
+
+    await expect(
+      auth.stepUp({ acr: "mfa", maxAge: 0, redirectURL: redirectUri }),
+    ).resolves.toEqual({
+      success: true,
+      accessToken: "access-token",
+      idToken: "id-token",
+    });
+
+    expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
+    const [discovery, options] = mocked.promptAsync.mock.calls[0];
+    expect(discovery).toEqual({ authorizationEndpoint });
+    expect(options).toMatchObject({
+      showInRecents: true,
+      url: expect.any(String),
+    });
+    const browserUrl = new URL(options.url!);
+    expect(Object.fromEntries(browserUrl.searchParams)).toEqual({
+      client_id: "client-id",
+      redirect_uri: redirectUri,
+      response_type: "code",
+      state: "expo-state",
+      nonce: GENERATED_STEP_UP_NONCE,
+      code_challenge: "expo-challenge",
+      code_challenge_method: "S256",
+      scope: "openid profile email offline",
+      has_success_page: "true",
+      acr_values: "mfa",
+      max_age: "0",
+      lang: "fr",
+    });
+    expect(mocked.exchangeCodeAsync).toHaveBeenCalledTimes(1);
+    expect(mocked.exchangeCodeAsync).toHaveBeenCalledWith(
+      {
+        clientId: "client-id",
+        code: "authorization-code",
+        redirectUri,
+        extraParams: { code_verifier: "expo-verifier" },
+      },
+      { tokenEndpoint: "https://example.kinde.com/oauth2/token" },
+    );
+    expect(mocked.stepUp.mock.calls[0]?.[1]).not.toHaveProperty("prompt");
+    expect(
+      mocked.mapLoginMethodParamsForUrl.mock.calls[0]?.[0],
+    ).not.toHaveProperty("prompt");
+  });
+
+  it("merges per-call browser options over step-up defaults without dropping other configured options", async () => {
+    const { auth } = await createProvider(undefined, {
+      browserOptions: { preferEphemeralSession: true, showInRecents: false },
+    });
+
+    await auth.stepUp({ maxAge: 0 }, { preferEphemeralSession: false });
+
+    expect(mocked.promptAsync).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        preferEphemeralSession: false,
+        showInRecents: false,
+        url: expect.any(String),
+      }),
+    );
+  });
+
+  it("fires success callbacks and the stepUp event exactly once", async () => {
+    const onSuccess = vi.fn();
+    const onEvent = vi.fn();
+    const onError = vi.fn();
+    const { auth } = await createProvider({ onSuccess, onEvent, onError });
+
+    const result = await auth.stepUp({ acr: "mfa" });
+
+    expect(result).toEqual({
+      success: true,
+      accessToken: "access-token",
+      idToken: "id-token",
+    });
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onSuccess).toHaveBeenCalledWith(mockUser, {}, auth);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(onEvent).toHaveBeenCalledWith("stepUp", result, auth);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, { acrValues: ["mfa", "phr"] }, { acr: null, maxAge: null }])(
+    "rejects missing acr and maxAge before creating a request: %j",
+    async (options) => {
+      const { auth } = await createProvider();
+
+      await expect(
+        auth.stepUp(options as unknown as StepUpOptions),
+      ).rejects.toThrow("stepUp requires acr or maxAge.");
+
+      expect(mocked.authRequest).not.toHaveBeenCalled();
+      expect(mocked.getAuthRequestConfigAsync).not.toHaveBeenCalled();
+      expect(mocked.stepUp).not.toHaveBeenCalled();
+      expect(mocked.promptAsync).not.toHaveBeenCalled();
+      expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+    },
+  );
+
+  it("propagates a shared builder rejection before opening a browser", async () => {
+    const error = new Error("OpenID discovery failed");
+    mocked.stepUp.mockRejectedValueOnce(error);
+    const { auth } = await createProvider();
+
+    await expect(auth.stepUp({ acr: "mfa" })).rejects.toBe(error);
+
+    expect(mocked.promptAsync).not.toHaveBeenCalled();
+    expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+  });
+
+  it("propagates Expo request-config rejection before building a URL or opening a browser", async () => {
+    const error = new Error("Expo request configuration failed");
+    mocked.getAuthRequestConfigAsync.mockRejectedValueOnce(error);
+    const { auth } = await createProvider();
+
+    await expect(auth.stepUp({ acr: "mfa" })).rejects.toBe(error);
+
+    expect(mocked.stepUp).not.toHaveBeenCalled();
+    expect(mocked.promptAsync).not.toHaveBeenCalled();
+    expect(mocked.openAuthSessionAsync).not.toHaveBeenCalled();
+    expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+  });
+
+  it.each(["login", "register"] as const)(
+    "leaves ordinary %s request initialization and code exchange unchanged",
+    async (method) => {
+      const { auth } = await createProvider();
+
+      await expect(auth[method]()).resolves.toEqual({
+        success: true,
+        accessToken: "access-token",
+        idToken: "id-token",
+      });
+
+      expect(mocked.getAuthRequestConfigAsync).not.toHaveBeenCalled();
+      expect(mocked.randomUUID).not.toHaveBeenCalled();
+      expect(mocked.stepUp).not.toHaveBeenCalled();
+      expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
+      expect(mocked.promptAsync).toHaveBeenCalledWith(
+        { authorizationEndpoint: "https://example.kinde.com/oauth2/auth" },
+        { showInRecents: true },
+      );
+      expect(mocked.exchangeCodeAsync).toHaveBeenCalledWith(
+        {
+          clientId: "client-id",
+          code: "authorization-code",
+          redirectUri: "kinde://redirect",
+          extraParams: undefined,
+        },
+        { tokenEndpoint: "https://example.kinde.com/oauth2/token" },
+      );
+    },
+  );
+});
+
+describe("KindeAuthProvider token session lock", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    vi.stubGlobal("navigator", undefined);
+    mocked.getInsecureStorage.mockReturnValue(null);
+    mocked.storageSettings.useInsecureForRefreshToken = false;
+    mocked.getUserProfile.mockResolvedValue(mockUser);
+    mocked.promptAsync.mockResolvedValue(authSuccessResult());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const createStepUpPopup = () => ({
+    closed: false,
+    document: {
+      title: "",
+      head: { append: vi.fn() },
+      body: { style: {}, textContent: "" },
+      createElement: (tagName: string) => ({ tagName }),
+    },
+    close() {
+      this.closed = true;
+    },
+  });
+
+  it.each(["complete", "logout", "discovery error"] as const)(
+    "reserves one named window during slow web step-up: %s",
+    async (outcome) => {
+      const { auth } = await createProvider();
+      const popup = createStepUpPopup();
+      const open = vi.fn(() => popup);
+      vi.stubGlobal("window", { open });
+      let finish!: (value: { url: URL }) => void;
+      let fail!: (error: Error) => void;
+      mocked.stepUp.mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          finish = resolve;
+          fail = reject;
+        }),
+      );
+      const pending = auth.stepUp({ acr: "mfa" });
+      // No await: the reservation must still be in the original click handler.
+      expect(open).toHaveBeenCalledExactlyOnceWith(
+        "about:blank",
+        expect.stringMatching(/^kinde-step-up-/),
+        expect.any(String),
+      );
+      expect(popup.document.body.textContent).toContain(
+        "Preparing verification",
+      );
+      await vi.waitFor(() => expect(mocked.stepUp).toHaveBeenCalledOnce());
+      expect(mocked.promptAsync).not.toHaveBeenCalled();
+      if (outcome === "logout") {
+        await auth.logout();
+        expect(popup.closed).toBe(true);
+      }
+      if (outcome === "discovery error") {
+        fail(new Error("Discovery unavailable"));
+        await expect(pending).rejects.toThrow("Discovery unavailable");
+      } else {
+        if (outcome === "complete") {
+          await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+            success: false,
+          });
+          expect(open).toHaveBeenCalledOnce();
+        }
+        finish({ url: new URL("https://example.kinde.com/oauth2/auth") });
+        await expect(pending).resolves.toMatchObject({
+          success: outcome === "complete",
+        });
+      }
+      if (outcome === "complete") {
+        expect(popup.document.head.append).toHaveBeenCalledWith({
+          tagName: "meta",
+          name: "viewport",
+          content: "width=device-width, initial-scale=1",
+        });
+        expect(mocked.promptAsync).toHaveBeenCalledExactlyOnceWith(
+          expect.anything(),
+          expect.objectContaining({
+            windowName: vi.mocked(window.open).mock.calls[0][1],
+          }),
+        );
+      } else {
+        expect(mocked.promptAsync).not.toHaveBeenCalled();
+      }
+      expect(popup.closed).toBe(true);
+    },
+  );
+
+  it("allows web step-up retry after closing the loading window", async () => {
+    const { auth } = await createProvider();
+    const firstPopup = createStepUpPopup();
+    const open = vi.fn(createStepUpPopup).mockReturnValueOnce(firstPopup);
+    vi.stubGlobal("window", { open });
+
+    let finishPreparation!: () => void;
+    const preparation = new Promise<void>((resolve) => {
+      finishPreparation = resolve;
+    });
+    const buildStepUpUrl = mocked.stepUp.getMockImplementation()!;
+    mocked.stepUp.mockImplementationOnce(async (...args) => {
+      await preparation;
+      return buildStepUpUrl(...args);
+    });
+
+    let finishPrompt!: (result: AuthSessionResult) => void;
+    mocked.promptAsync.mockReturnValue(
+      new Promise((resolve) => {
+        finishPrompt = resolve;
+      }),
+    );
+    const options = { acr: "mfa" } as const;
+    const first = auth.stepUp(options);
+    await vi.waitFor(() => expect(mocked.stepUp).toHaveBeenCalledOnce());
+    firstPopup.close();
+
+    const retry = auth.stepUp(options);
+    finishPreparation();
+    try {
+      expect(open).toHaveBeenCalledTimes(2);
+      await expect(first).resolves.toEqual({
+        success: false,
+        errorMessage: "Verification window was closed.",
+      });
+      // The first attempt's cleanup must not release the retry's reservation.
+      await expect(auth.stepUp(options)).resolves.toEqual({
+        success: false,
+        errorMessage: "Verification is already in progress.",
+      });
+    } finally {
+      finishPrompt(authSuccessResult());
+    }
+
+    await expect(retry).resolves.toMatchObject({ success: true });
+    expect(mocked.promptAsync).toHaveBeenCalledOnce();
+  });
+
+  it("blocks web step-up retry until the closed Expo prompt settles", async () => {
+    const { auth } = await createProvider();
+    const popup = createStepUpPopup();
+    const open = vi.fn(createStepUpPopup).mockReturnValueOnce(popup);
+    vi.stubGlobal("window", { open });
+
+    let finishPrompt!: (result: AuthSessionResult) => void;
+    mocked.promptAsync.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishPrompt = resolve;
+      }),
+    );
+    const options = { acr: "mfa" } as const;
+    const pending = auth.stepUp(options);
+    await vi.waitFor(() => expect(mocked.promptAsync).toHaveBeenCalledOnce());
+    popup.close();
+
+    const retry = auth.stepUp(options);
+    try {
+      expect(open).toHaveBeenCalledOnce();
+      await expect(retry).resolves.toEqual({
+        success: false,
+        errorMessage: "Verification is already in progress.",
+      });
+    } finally {
+      finishPrompt(userCancelledAuthResult());
+    }
+    await expect(pending).resolves.toMatchObject({ success: false });
+  });
+
+  it.each(["ios", "android"] as const)(
+    "leaves %s step-up presentation to Expo",
+    async (os) => {
+      const { Platform } = await import("react-native");
+      const originalOS = Platform.OS;
+      Object.assign(Platform, { OS: os });
+      try {
+        const { auth } = await createProvider();
+        const open = vi.fn();
+        vi.stubGlobal("window", { open });
+        await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+          success: true,
+        });
+        expect(open).not.toHaveBeenCalled();
+        expect(mocked.promptAsync.mock.calls[0][1]).not.toHaveProperty(
+          "windowName",
+        );
+      } finally {
+        Object.assign(Platform, { OS: originalOS });
+      }
+    },
+  );
+
+  it("reports a blocked web popup without starting discovery or the auth prompt", async () => {
+    const { auth } = await createProvider();
+    vi.stubGlobal("window", { open: () => null });
+    await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+      success: false,
+    });
+    expect(mocked.stepUp).not.toHaveBeenCalled();
+    expect(mocked.promptAsync).not.toHaveBeenCalled();
+  });
+
+  it("waits for the browser before locking and holds the lock through the refresh token write", async () => {
+    const { withTokenSessionLock } = await import("@kinde/js-utils");
+    const { auth, storage } = await createProvider();
+    let completePrompt!: (result: AuthSessionResult) => void;
+    mocked.promptAsync.mockReturnValueOnce(
+      new Promise((resolve) => {
+        completePrompt = resolve;
+      }),
+    );
+    const tokens = {
+      accessToken: "stepped-up-access-token",
+      idToken: "stepped-up-id-token",
+      refreshToken: "stepped-up-refresh-token",
+    };
+    mocked.exchangeCodeAsync.mockResolvedValueOnce(tokens);
+    let finishWrite!: () => void;
+    const pendingWrite = new Promise<undefined>((resolve) => {
+      finishWrite = () => resolve(undefined);
+    });
+    storage.setSessionItem
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockReturnValueOnce(pendingWrite);
+
+    const stepUp = auth.stepUp({ acr: "mfa" });
+    try {
+      await vi.waitFor(() => expect(mocked.promptAsync).toHaveBeenCalled());
+      expect(withTokenSessionLock).not.toHaveBeenCalled();
+      expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+
+      completePrompt(authSuccessResult());
+      await vi.waitFor(() =>
+        expect(storage.setSessionItem).toHaveBeenCalledWith(
+          StorageKeys.refreshToken,
+          tokens.refreshToken,
+        ),
+      );
+      const refresh = vi.fn(async () => undefined);
+      const queuedRefresh = withTokenSessionLock(refresh);
+      await Promise.resolve();
+      expect(refresh).not.toHaveBeenCalled();
+
+      finishWrite();
+      await expect(stepUp).resolves.toMatchObject({ success: true });
+      await queuedRefresh;
+      expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+      completePrompt(authSuccessResult());
+      finishWrite();
+    }
+  });
+
+  it.each(["login", "stepUp"] as const)(
+    "clears and revokes the committed tokens when logout overlaps the %s code exchange",
+    async (method) => {
+      vi.useFakeTimers();
+      const { auth, storage } = await createProvider(undefined, undefined, {
+        isAuthenticated: true,
+      });
+      const storedTokens = new Map<StorageKeys, unknown>([
+        [StorageKeys.idToken, "old-id-token"],
+        [StorageKeys.accessToken, "old-access-token"],
+        [StorageKeys.refreshToken, "old-refresh-token"],
+      ]);
+      storage.getSessionItem.mockImplementation(async (key) => {
+        const value = storedTokens.get(key);
+        return typeof value === "string" ? value : null;
+      });
+      storage.setSessionItem.mockImplementation(async (key, value) => {
+        storedTokens.set(key, value);
+      });
+      storage.removeItems.mockImplementation(async (...keys) => {
+        for (const key of keys) storedTokens.delete(key);
+      });
+      storage.removeSessionItem.mockImplementation(async (key) => {
+        storedTokens.delete(key);
+      });
+
+      const tokens = {
+        idToken: "new-id-token",
+        accessToken: "new-access-token",
+        refreshToken: "new-refresh-token",
+      };
+      let completeExchange!: (result: typeof tokens) => void;
+      mocked.exchangeCodeAsync.mockReturnValueOnce(
+        new Promise((resolve) => {
+          completeExchange = resolve;
+        }),
+      );
+
+      const authentication =
+        method === "login" ? auth.login() : auth.stepUp({ acr: "mfa" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocked.exchangeCodeAsync).toHaveBeenCalledOnce();
+
+      const logout = auth.logout({ revokeToken: true });
+      await vi.advanceTimersByTimeAsync(0);
+      completeExchange(tokens);
+
+      const result = await authentication;
+      if (method === "login") expect(result.success).toBe(true);
+      await expect(logout).resolves.toEqual({ success: true });
+      expect([...storedTokens]).toEqual([]);
+      expect(mocked.setIsAuthenticated.mock.calls).toEqual([[true], [false]]);
+      expect(mocked.revokeAsync).toHaveBeenCalledTimes(2);
+      expect(mocked.revokeAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ token: tokens.accessToken }),
+        expect.any(Object),
+      );
+      expect(mocked.revokeAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ token: tokens.refreshToken }),
+        expect.any(Object),
+      );
+    },
+  );
+
+  it("revokes the captured refresh token when the access read and cleanup fail", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { auth, storage } = await createProvider();
+    storage.getSessionItem.mockImplementation(async (key) => {
+      if (key === StorageKeys.accessToken) {
+        throw new Error("Access token is unreadable.");
+      }
+      return key === StorageKeys.refreshToken ? "refresh-token" : null;
+    });
+    storage.removeItems.mockRejectedValueOnce(
+      new Error("Could not remove the local tokens."),
+    );
+
+    await expect(auth.logout({ revokeToken: true })).resolves.toEqual({
+      success: false,
+    });
+    expect(mocked.revokeAsync).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        token: "refresh-token",
+        tokenTypeHint: "refresh_token",
+      }),
+      expect.any(Object),
+    );
+  });
+
+  it.each([1, 2])(
+    "does not report step-up success after logout during profile read %i",
+    async (readNumber) => {
+      const onEvent = vi.fn();
+      const onSuccess = vi.fn();
+      const { auth } = await createProvider({ onEvent, onSuccess });
+      let completeProfileRead!: (user: UserProfile) => void;
+      const pendingProfile = new Promise<UserProfile>((resolve) => {
+        completeProfileRead = resolve;
+      });
+      if (readNumber === 2)
+        mocked.getUserProfile.mockResolvedValueOnce(mockUser);
+      mocked.getUserProfile.mockReturnValueOnce(pendingProfile);
+
+      const stepUp = auth.stepUp({ acr: "mfa" });
+      try {
+        await vi.waitFor(() =>
+          expect(mocked.getUserProfile).toHaveBeenCalledTimes(readNumber),
+        );
+        await expect(auth.logout()).resolves.toEqual({ success: true });
+      } finally {
+        completeProfileRead(mockUser);
+      }
+
+      await expect(stepUp).resolves.toEqual({
+        success: false,
+        errorMessage: "The session ended before step-up completed.",
+      });
+      expect(onEvent.mock.calls.map(([event]) => event)).toEqual(["logout"]);
+      expect(onSuccess).not.toHaveBeenCalled();
+    },
+  );
+
+  it("waits for the web step-up prompt before hosted logout", async () => {
+    vi.useFakeTimers();
+    const { withTokenSessionLock } = await import("@kinde/js-utils");
+    const { auth, storage } = await createProvider();
+    const popup = createStepUpPopup();
+    vi.stubGlobal("window", {
+      open: vi.fn(createStepUpPopup).mockReturnValueOnce(popup),
+    });
+    let completePrompt!: (result: AuthSessionResult) => void;
+    mocked.promptAsync.mockReturnValueOnce(
+      new Promise((resolve) => {
+        completePrompt = resolve;
+      }),
+    );
+
+    const stepUp = auth.stepUp({ acr: "mfa" });
+    let logout: ReturnType<typeof auth.logout>;
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocked.promptAsync).toHaveBeenCalledOnce();
+      logout = auth.logout();
+      const enterSessionLock = vi.fn(async () => undefined);
+      void withTokenSessionLock(enterSessionLock);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(popup.closed).toBe(true);
+      expect(storage.removeItems).toHaveBeenCalledWith(
+        StorageKeys.accessToken,
+        StorageKeys.idToken,
+      );
+      expect(mocked.setIsAuthenticated).toHaveBeenCalledWith(false);
+      expect(enterSessionLock).toHaveBeenCalledOnce();
+      expect(mocked.openAuthSessionAsync).not.toHaveBeenCalled();
+    } finally {
+      completePrompt(authSuccessResult());
+    }
+
+    await expect(logout).resolves.toEqual({ success: true });
+    expect(mocked.openAuthSessionAsync).toHaveBeenCalledOnce();
+    await expect(stepUp).resolves.toEqual({
+      success: false,
+      errorMessage: "The session ended before step-up completed.",
+    });
+    expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+    expect(storage.setSessionItem).not.toHaveBeenCalled();
+
+    await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+      success: true,
+    });
+  });
+
+  it.each([StorageKeys.accessToken, StorageKeys.refreshToken])(
+    "clears the session when the step-up %s write fails",
+    async (failedKey) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const onError = vi.fn();
+      const { auth, storage } = await createProvider({ onError }, undefined, {
+        isAuthenticated: true,
+      });
+      const storedTokens = new Map<StorageKeys, unknown>([
+        [StorageKeys.idToken, "old-id-token"],
+        [StorageKeys.accessToken, "old-access-token"],
+        [StorageKeys.refreshToken, "old-refresh-token"],
+      ]);
+      const writeError = new Error("Could not persist the replacement token.");
+      storage.setSessionItem.mockImplementation(async (key, value) => {
+        if (key === failedKey) throw writeError;
+        storedTokens.set(key, value);
+      });
+      storage.removeSessionItem.mockImplementation(async (key) => {
+        storedTokens.delete(key);
+      });
+      mocked.exchangeCodeAsync.mockResolvedValueOnce({
+        idToken: "new-id-token",
+        accessToken: "new-access-token",
+        refreshToken: "new-refresh-token",
+      });
+
+      expect(auth.isAuthenticated).toBe(true);
+      await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+        success: false,
+        errorMessage: writeError.message,
+      });
+      expect([...storedTokens]).toEqual([]);
+      expect(mocked.setIsAuthenticated).toHaveBeenCalledExactlyOnceWith(false);
+      expect(mocked.clearRefreshTimer).toHaveBeenCalledOnce();
+      expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledExactlyOnceWith(
+        { error: "ERR_LOGIN", errorDescription: writeError.message },
+        {},
+        auth,
+      );
+    },
+  );
+
+  it("clears the session when the login refresh token write fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { auth, storage } = await createProvider();
+    const storedTokens = new Map<StorageKeys, string>();
+    const writeError = new Error("Could not persist the refresh token.");
+    storage.setSessionItem.mockImplementation(async (key, value) => {
+      if (key === StorageKeys.refreshToken) throw writeError;
+      storedTokens.set(key, value as string);
+    });
+    storage.getSessionItem.mockImplementation(
+      async (key) => storedTokens.get(key) ?? null,
+    );
+    storage.removeSessionItem.mockImplementation(async (key) => {
+      storedTokens.delete(key);
+    });
+    mocked.exchangeCodeAsync.mockResolvedValueOnce({
+      idToken: "new-id-token",
+      accessToken: "new-access-token",
+      refreshToken: "new-refresh-token",
+    });
+
+    await expect(auth.login()).resolves.toEqual({
+      success: false,
+      errorMessage: writeError.message,
+    });
+    await expect(auth.getAccessToken()).resolves.toBeNull();
+    expect(storedTokens.size).toBe(0);
+  });
+
+  it("releases the lock when exchange times out and ignores a late token response", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { withTokenSessionLock } = await import("@kinde/js-utils");
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const { auth, storage } = await createProvider({ onSuccess, onError });
+    const tokens = {
+      accessToken: "late-access-token",
+      idToken: "late-id-token",
+      refreshToken: "late-refresh-token",
+    };
+    let completeExchange!: (result: typeof tokens) => void;
+    mocked.exchangeCodeAsync.mockReturnValueOnce(
+      new Promise((resolve) => {
+        completeExchange = resolve;
+      }),
+    );
+
+    const stepUp = auth.stepUp({ acr: "mfa" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocked.exchangeCodeAsync).toHaveBeenCalledTimes(1);
+    const refresh = vi.fn(async () => undefined);
+    const queuedRefresh = withTokenSessionLock(refresh);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(refresh).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(stepUp).resolves.toEqual({
+      success: false,
+      errorMessage: "Authorization code exchange timed out.",
+    });
+    await queuedRefresh;
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    completeExchange(tokens);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storage.setSessionItem).not.toHaveBeenCalled();
+    expect(storage.removeSessionItem).not.toHaveBeenCalled();
+    expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
+
+  it.each(["login", "stepUp"] as const)(
+    "releases logout after the shared validation deadline for %s and ignores a late result",
+    async (method) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { auth, storage } = await createProvider(undefined, {
+        enhancedSecurity: true,
+      });
+      let finishAccessCheck!: (result: { valid: boolean }) => void;
+      const accessCheck = new Promise<{ valid: boolean }>((resolve) => {
+        finishAccessCheck = resolve;
+      });
+      mocked.validateToken
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) =>
+              setTimeout(() => resolve({ valid: true }), 20_000),
+            ),
+        )
+        .mockReturnValueOnce(accessCheck);
+
+      const authentication =
+        method === "login" ? auth.login() : auth.stepUp({ acr: "mfa" });
+      let logout: ReturnType<typeof auth.logout> | undefined;
+      try {
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(mocked.validateToken).toHaveBeenCalledTimes(2);
+        logout = auth.logout();
+
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(storage.removeItems).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(storage.removeItems).toHaveBeenCalledOnce();
+        await expect(authentication).resolves.toEqual({
+          success: false,
+          errorMessage: "Token validation timed out.",
+        });
+        await expect(logout).resolves.toEqual({ success: true });
+        expect(storage.setSessionItem).not.toHaveBeenCalled();
+      } finally {
+        finishAccessCheck({ valid: true });
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.all([authentication, logout]);
+      }
+
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+      expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      expect(mocked.setIsAuthenticated).toHaveBeenCalledExactlyOnceWith(false);
+    },
+  );
+
+  it.each([
+    ["access token", { idToken: "stepped-up-id-token", refreshToken: "RT2" }],
+    [
+      "ID token",
+      { accessToken: "stepped-up-access-token", refreshToken: "RT2" },
+    ],
+  ] as const)(
+    "leaves the existing session untouched when step-up omits the %s",
+    async (_missingToken, exchangeCodeResponse) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const onSuccess = vi.fn();
+      const { auth, storage } = await createProvider({ onSuccess });
+      mocked.exchangeCodeAsync.mockResolvedValueOnce(exchangeCodeResponse);
+
+      await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+        success: false,
+        errorMessage:
+          "Step-up did not return both an access token and an ID token.",
+      });
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+      expect(storage.removeSessionItem).not.toHaveBeenCalled();
+      expect(onSuccess).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["ID", [false]],
+    ["access", [true, false]],
+  ] as const)(
+    "leaves the existing session untouched when enhanced security rejects the %s token",
+    async (tokenName, validationResults) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const onSuccess = vi.fn();
+      const { auth, storage } = await createProvider(
+        { onSuccess },
+        { enhancedSecurity: true },
+      );
+      mocked.exchangeCodeAsync.mockResolvedValueOnce({
+        accessToken: "stepped-up-access-token",
+        idToken: "stepped-up-id-token",
+        refreshToken: "RT2",
+      });
+      for (const valid of validationResults) {
+        mocked.validateToken.mockResolvedValueOnce({ valid });
+      }
+
+      await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+        success: false,
+        errorMessage: `Step-up returned an invalid ${tokenName} token.`,
+      });
+      expect(mocked.validateToken).toHaveBeenCalledTimes(
+        validationResults.length,
+      );
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+      expect(storage.removeSessionItem).not.toHaveBeenCalled();
+      expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      expect(onSuccess).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    {
+      name: "accepts the generated nonce on a plain step-up request",
+      claims: { nonce: GENERATED_STEP_UP_NONCE },
+      success: true,
+    },
+    {
+      name: "accepts the generated nonce even if reauth state replaces it in the built URL",
+      restoredNonce: "old-nonce",
+      claims: { nonce: GENERATED_STEP_UP_NONCE },
+      success: true,
+    },
+    {
+      name: "rejects the nonce from reauth state in the ID token",
+      restoredNonce: "old-nonce",
+      claims: { nonce: "old-nonce" },
+      success: false,
+    },
+    { name: "rejects a missing ID-token nonce", claims: {}, success: false },
+  ])("$name", async ({ restoredNonce, claims, success }) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { auth, storage } = await createProvider();
+    const builderNonce = restoredNonce ?? GENERATED_STEP_UP_NONCE;
+    const url = new URL("https://example.kinde.com/oauth2/auth");
+    url.searchParams.set("nonce", builderNonce);
+    mocked.stepUp.mockResolvedValueOnce({
+      url,
+      state: "expo-state",
+      nonce: builderNonce,
+      codeChallenge: "expo-challenge",
+      codeVerifier: "shared-verifier",
+    });
+    vi.mocked(jwtDecoder).mockReturnValueOnce(claims);
+
+    const result = await auth.stepUp({
+      acr: "mfa",
+      ...(restoredNonce && {
+        reauthState: btoa(JSON.stringify({ nonce: restoredNonce })),
+      }),
+    });
+
+    expect(jwtDecoder).toHaveBeenCalledWith("id-token");
+    if (success) {
+      expect(result.success).toBe(true);
+      expect(storage.setSessionItem).toHaveBeenCalledWith(
+        StorageKeys.idToken,
+        "id-token",
+      );
+    } else {
+      expect(result).toEqual({
+        success: false,
+        errorMessage: "Step-up ID token nonce does not match the request.",
+      });
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+      expect(storage.removeSessionItem).not.toHaveBeenCalled();
+    }
+    const promptedUrl = mocked.promptAsync.mock.calls[0][1].url;
+    expect(new URL(promptedUrl!).searchParams.getAll("nonce")).toEqual([
+      GENERATED_STEP_UP_NONCE,
+    ]);
+  });
+
+  it.each([
+    ["phr", 0, "mfa", 1005, false, 0],
+    ["phr", 0, "phr", 969, false, 0],
+    ["phr", 0, "phr", undefined, false, 0],
+    ["phr", 0, "phr", 1005, true, 0],
+    ["mfa", 0, "phr", 1005, true, 0],
+    ["phr", 0, "phr", 1000, true, 30],
+    ["phr", 0, "phr", 1010, true, -30],
+    ["phr", 0, "phr", 1041, false, 0],
+    [undefined, 300, undefined, 679, false, 0],
+    [undefined, 300, undefined, 680, true, 0],
+    [undefined, undefined, undefined, undefined, true, 0],
+  ] as const)(
+    "validates step-up context before writing: %j %j %j %j → %j (device offset: %is)",
+    async (requiredAcr, sentMaxAge, acr, authTime, success, deviceOffset) => {
+      vi.useFakeTimers();
+      vi.setSystemTime((1000 + deviceOffset) * 1000);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { auth, storage } = await createProvider();
+      const url = new URL("https://example.kinde.com/oauth2/auth");
+      if (requiredAcr) url.searchParams.set("acr_values", requiredAcr);
+      if (sentMaxAge === undefined) {
+        url.searchParams.set("prompt", "login");
+      } else {
+        url.searchParams.set("max_age", String(sentMaxAge));
+      }
+      mocked.stepUp.mockResolvedValueOnce({
+        url,
+        state: "expo-state",
+        nonce: "shared-nonce",
+        codeChallenge: "expo-challenge",
+        codeVerifier: "shared-verifier",
+      });
+      mocked.promptAsync.mockImplementationOnce(async () => {
+        vi.setSystemTime((1010 + deviceOffset) * 1000);
+        return authSuccessResult();
+      });
+      vi.mocked(jwtDecoder).mockReturnValueOnce({
+        nonce: GENERATED_STEP_UP_NONCE,
+        acr,
+        auth_time: authTime,
+      });
+      const result = await auth.stepUp({
+        acr: requiredAcr,
+        maxAge: sentMaxAge ?? 0,
+      });
+      expect(result.success).toBe(success);
+      if (!success) {
+        expect(result).toMatchObject({
+          errorMessage:
+            "Step-up did not meet the requested authentication context.",
+        });
+        expect(storage.setSessionItem).not.toHaveBeenCalled();
+        expect(storage.removeSessionItem).not.toHaveBeenCalled();
+        expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("leaves the existing session untouched when step-up omits a replacement refresh token", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const onSuccess = vi.fn();
+    const { auth, storage } = await createProvider({ onSuccess });
+    storage.getSessionItem.mockResolvedValueOnce("RT1");
+    mocked.exchangeCodeAsync.mockResolvedValueOnce({
+      accessToken: "stepped-up-access-token",
+      idToken: "stepped-up-id-token",
+    });
+
+    await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+      success: false,
+      errorMessage: "Step-up did not return a replacement refresh token.",
+    });
+    expect(storage.getSessionItem).toHaveBeenCalledWith(
+      StorageKeys.refreshToken,
+    );
+    expect(storage.setSessionItem).not.toHaveBeenCalled();
+    expect(storage.removeSessionItem).not.toHaveBeenCalled();
+    expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
+
+  it.each(["split web", "native"] as const)(
+    "sends the replacement refresh token after step-up (%s)",
+    async (mode) => {
+      const splitWeb = mode === "split web";
+      const {
+        clearActiveStorage,
+        clearInsecureStorage,
+        LocalStorage,
+        MemoryStorage,
+        refreshToken,
+        setActiveStorage,
+        setInsecureStorage,
+        storageSettings,
+      } =
+        await vi.importActual<typeof import("@kinde/js-utils")>(
+          "@kinde/js-utils",
+        );
+      const domain = splitWeb
+        ? "https://auth.example.test"
+        : "https://example.kinde.com";
+      const clientId = "client-id";
+      let storage: SessionManager;
+      if (mode === "native") {
+        const { ExpoSecureStore } = await vi.importActual<
+          typeof import("./storage/ExpoSecureStore")
+        >("./storage/ExpoSecureStore");
+        storage = new ExpoSecureStore();
+      } else {
+        storage = new MemoryStorage();
+      }
+      if (splitWeb) {
+        const values = new Map<string, string>();
+        vi.stubGlobal("localStorage", {
+          getItem: (key: string) => values.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            values.set(key, value);
+          },
+          removeItem: (key: string) => {
+            values.delete(key);
+          },
+        });
+      }
+      const refreshStorage = splitWeb ? new LocalStorage() : storage;
+      await refreshStorage.setSessionItem(StorageKeys.refreshToken, "RT1");
+      configureProviderState(storage);
+
+      const { KindeAuthProvider } = await import("./KindeAuthProvider");
+      const providerElement = KindeAuthProvider({
+        children: null,
+        config: { domain, clientId },
+      });
+      const auth = (providerElement as { props: { value: KindeAuthHook } })
+        .props.value;
+      const exchangeCodeResponse = {
+        accessToken: "stepped-up-access-token",
+        idToken: "stepped-up-id-token",
+        refreshToken: "RT2",
+      };
+      mocked.exchangeCodeAsync.mockResolvedValueOnce(exchangeCodeResponse);
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ access_token: "refreshed-access-token" }),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      setActiveStorage(storage);
+      const previousSetting = storageSettings.useInsecureForRefreshToken;
+      try {
+        if (splitWeb) {
+          setInsecureStorage(refreshStorage);
+          mocked.getInsecureStorage.mockReturnValue(refreshStorage);
+          storageSettings.useInsecureForRefreshToken = true;
+          mocked.storageSettings.useInsecureForRefreshToken = true;
+        }
+
+        await expect(auth.stepUp({ acr: "mfa" })).resolves.toMatchObject({
+          success: true,
+        });
+        expect(
+          await refreshStorage.getSessionItem(StorageKeys.refreshToken),
+        ).toBe("RT2");
+        if (splitWeb) {
+          expect(
+            await storage.getSessionItem(StorageKeys.refreshToken),
+          ).toBeNull();
+        }
+        expect(mocked.refreshToken).not.toHaveBeenCalled();
+
+        await expect(refreshToken({ domain, clientId })).resolves.toMatchObject(
+          {
+            success: true,
+          },
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const [url, request] = fetchMock.mock.calls[0];
+        expect(url).toBe(`${domain}/oauth2/token`);
+        expect(request?.method).toBe("POST");
+        const body = new URLSearchParams(String(request?.body));
+        expect(body.get("grant_type")).toBe("refresh_token");
+        expect(body.get("refresh_token")).toBe("RT2");
+      } finally {
+        if (splitWeb) {
+          clearInsecureStorage();
+          mocked.getInsecureStorage.mockReturnValue(null);
+          storageSettings.useInsecureForRefreshToken = previousSetting;
+          mocked.storageSettings.useInsecureForRefreshToken = false;
+        }
+        clearActiveStorage();
+      }
+    },
+  );
+});
+
+describe("KindeAuthProvider callback errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    mocked.getUserProfile.mockResolvedValue(mockUser);
+    mocked.promptAsync.mockResolvedValue(authSuccessResult());
+  });
+
+  it.each([
+    {
+      code: "unmet_authentication_requirements",
+      className: "UnmetAuthenticationRequirementsError",
+      options: { acr: "mfa", maxAge: 0 },
+    },
+    {
+      code: "login_required",
+      className: "LoginRequiredError",
+      options: { acrValues: "mfa", maxAge: 0 },
+    },
+  ] as const)(
+    "should reject $code with the shared error class and preserve the session without retrying",
+    async ({ code, className, options }) => {
+      const errors = await import("./index");
+      const onError = vi.fn();
+      const onSuccess = vi.fn();
+      const onEvent = vi.fn();
+      const { auth, storage } = await createProvider({
+        onError,
+        onSuccess,
+        onEvent,
+      });
+      mocked.promptAsync.mockResolvedValueOnce(authOAuthErrorResult(code));
+
+      const result = auth.stepUp(options);
+
+      await expect(result).rejects.toBeInstanceOf(errors[className]);
+      await expect(result).rejects.toMatchObject({
+        error: code,
+        errorDescription: "Extra verification could not be completed",
+        state: "expo-state",
+        acr: "mfa",
+        maxAge: 0,
+      });
+      expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
+      expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+      expect(storage.removeSessionItem).not.toHaveBeenCalled();
+      expect(storage.removeItems).not.toHaveBeenCalled();
+      expect(mocked.clearInsecureStorage).not.toHaveBeenCalled();
+      expect(mocked.setRefreshTimer).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(onEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["login", "register"] as const)(
+    "returns the existing failure result when %s cannot meet a requested context",
+    async (method) => {
+      const { mapLoginMethodParamsForUrl } =
+        await vi.importActual<typeof import("@kinde/js-utils")>(
+          "@kinde/js-utils",
+        );
+      mocked.mapLoginMethodParamsForUrl.mockImplementationOnce(
+        mapLoginMethodParamsForUrl,
+      );
+      const onError = vi.fn();
+      const { auth } = await createProvider({ onError });
+      mocked.promptAsync.mockResolvedValueOnce(
+        authOAuthErrorResult("unmet_authentication_requirements"),
+      );
+
+      await expect(
+        auth[method]({ acrValues: "phr", maxAge: 0 }),
+      ).resolves.toEqual({
+        success: false,
+        errorMessage: "Unknown error",
+      });
+      expect(mocked.authRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          extraParams: expect.objectContaining({
+            acr_values: "phr",
+            max_age: "0",
+          }),
+        }),
+      );
+      expect(onError).toHaveBeenCalledExactlyOnceWith(
+        { error: "ERR_LOGIN", errorDescription: "Unknown error" },
+        {},
+        auth,
+      );
+      expect(mocked.promptAsync).toHaveBeenCalledTimes(1);
+      expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses Expo's state_mismatch instead of the raw callback error", async () => {
+    const { auth, storage } = await createProvider();
+    mocked.promptAsync.mockResolvedValueOnce(
+      authOAuthErrorResult("state_mismatch", {
+        error: "unmet_authentication_requirements",
+      }),
+    );
+
+    await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+      success: false,
+      errorMessage: "Unknown error",
+    });
+    expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+    expect(storage.setSessionItem).not.toHaveBeenCalled();
+  });
+
+  it.each(["wrong-state", ""])(
+    "should not report a typed callback error for invalid state: %j",
+    async (state) => {
+      const { auth, storage } = await createProvider();
+      mocked.promptAsync.mockResolvedValueOnce(
+        authOAuthErrorResult("unmet_authentication_requirements", { state }),
+      );
+
+      await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+        success: false,
+        errorMessage: "Unknown error",
+      });
+      expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
+      expect(storage.setSessionItem).not.toHaveBeenCalled();
+    },
+  );
+
+  it("should retain generic failure handling for unrelated OAuth errors", async () => {
+    const onError = vi.fn();
+    const { auth } = await createProvider({ onError });
+    mocked.promptAsync.mockResolvedValueOnce(
+      authOAuthErrorResult("access_denied"),
+    );
+
+    await expect(auth.stepUp({ acr: "mfa" })).resolves.toEqual({
+      success: false,
+      errorMessage: "Unknown error",
+    });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
   });
 });
 
@@ -650,22 +2273,22 @@ describe("KindeAuthProvider switchOrg", () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it("returns failure without interactive retry when silent auth returns an OAuth error", async () => {
+  it("returns the existing failure without interactive retry when silent auth requires login", async () => {
     const onSuccess = vi.fn();
     const onEvent = vi.fn();
     const onError = vi.fn();
 
-    mocked.promptAsync.mockResolvedValueOnce(silentAuthOAuthErrorResult());
+    mocked.promptAsync.mockResolvedValueOnce(
+      authOAuthErrorResult("login_required"),
+    );
 
-    const { switchOrg } = await createProvider({
+    const { auth, switchOrg } = await createProvider({
       onError,
       onEvent,
       onSuccess,
     });
 
-    const result = await switchOrg("org_abc");
-
-    expect(result).toEqual({
+    await expect(switchOrg("org_abc")).resolves.toEqual({
       success: false,
       errorMessage: "Unknown error",
     });
@@ -679,22 +2302,12 @@ describe("KindeAuthProvider switchOrg", () => {
     );
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onEvent).not.toHaveBeenCalled();
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(onError).toHaveBeenCalledWith(
-      {
-        error: "ERR_LOGIN",
-        errorDescription: "Unknown error",
-      },
+    expect(onError).toHaveBeenCalledExactlyOnceWith(
+      { error: "ERR_LOGIN", errorDescription: "Unknown error" },
       {},
-      expect.objectContaining({ switchOrg: expect.any(Function) }),
+      auth,
     );
-    expect(onError).not.toHaveBeenCalledWith(
-      expect.objectContaining({
-        errorDescription: SWITCH_ORG_SILENT_AUTH_TIMEOUT_MESSAGE,
-      }),
-      expect.anything(),
-      expect.anything(),
-    );
+    expect(mocked.exchangeCodeAsync).not.toHaveBeenCalled();
   });
 
   it("falls back to interactive login after silent timeout and fires callbacks once", async () => {
