@@ -55,8 +55,6 @@ import {
   LoginResponse,
   LogoutRequest,
   LogoutResult,
-  PermissionAccess,
-  Permissions,
   KindeBrowserOptions,
   StepUpOptions,
 } from "./types";
@@ -1126,49 +1124,6 @@ export const KindeAuthProvider = ({
     return jwtDecoder<T>(token);
   }
 
-  /**
-   *
-   * @param permissionKey gets the value of a permission
-   * @returns { PermissionAccess }
-   */
-  async function getPermission(
-    permissionKey: string,
-  ): Promise<PermissionAccess> {
-    const token = await getDecodedToken();
-
-    if (!token) {
-      return {
-        permissionKey,
-        orgCode: null,
-        isGranted: false,
-      };
-    }
-
-    const permissions = token.permissions || [];
-    return {
-      permissionKey,
-      orgCode: token.org_code,
-      isGranted: !!permissions.includes(permissionKey),
-    };
-  }
-
-  async function getPermissions(): Promise<Permissions> {
-    const token = await getDecodedToken();
-
-    if (!token) {
-      return {
-        orgCode: null,
-        permissions: [],
-      };
-    }
-
-    const permissions = token.permissions || [];
-    return {
-      orgCode: token.org_code,
-      permissions,
-    };
-  }
-
   const contextValue = useMemo((): KindeAuthHook => {
     return {
       login,
@@ -1239,7 +1194,9 @@ export const KindeAuthProvider = ({
        * @param permissionKey gets the value of a permission
        * @returns { PermissionAccess }
        */
-      getPermission: async (...args: Parameters<typeof getPermission>) => {
+      getPermission: async (
+        ...args: Parameters<KindeAuthHook["getPermission"]>
+      ) => {
         const { getPermission } = await import("@kinde/js-utils");
         return getPermission(...args);
       },
@@ -1248,7 +1205,9 @@ export const KindeAuthProvider = ({
        * Get all permissions
        * @returns { Promise<Permissions> }
        */
-      getPermissions: async (...args: Parameters<typeof getPermissions>) => {
+      getPermissions: async (
+        ...args: Parameters<KindeAuthHook["getPermissions"]>
+      ) => {
         const { getPermissions } = await import("@kinde/js-utils");
         return getPermissions(...args);
       },

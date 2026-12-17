@@ -1,5 +1,8 @@
 # Kinde Expo SDK
 
+[![CI](https://github.com/kinde-oss/expo/actions/workflows/ci.yml/badge.svg)](https://github.com/kinde-oss/expo/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/kinde-oss/expo/graph/badge.svg)](https://codecov.io/gh/kinde-oss/expo)
+
 The Kinde Expo SDK allows developers to quickly and securely integrate a new or an existing Expo application into the Kinde platform.
 
 You can also use the [Expo starter kit](https://github.com/kinde-starter-kits/expo-starter-kit) to get started.
@@ -10,7 +13,7 @@ You can also use the [Expo starter kit](https://github.com/kinde-starter-kits/ex
 npx nypm add @kinde/expo
 ```
 
-This package targets Expo SDK 56.
+This package supports Expo SDK 56, 57 and 58.
 
 ## **Environment variables**
 
