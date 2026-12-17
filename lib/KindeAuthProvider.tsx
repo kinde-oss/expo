@@ -31,6 +31,7 @@ import {
   LoginRequiredError,
 } from "@kinde/js-utils";
 import { validateToken } from "@kinde/jwt-validator";
+import { issuerForDomain } from "./issuer";
 import {
   AuthRequest,
   AuthRequestPromptOptions,
@@ -102,10 +103,13 @@ enum AuthEvent {
 
 const TOKEN_EXCHANGE_TIMEOUT_MS = 30_000;
 const TOKEN_VALIDATION_TIMEOUT_MS = 30_000;
-const STEP_UP_CLOCK_SKEW_SECONDS = 30;
+const CLOCK_SKEW_SECONDS = 30;
 const SWITCH_ORG_SILENT_AUTH_TIMEOUT_MS = 30_000;
 const SWITCH_ORG_SILENT_AUTH_TIMEOUT_MESSAGE =
   "Organization switch timed out waiting for silent authentication. Your identity provider session may be stale.";
+
+// Kinde signs tokens with RS256.
+const TOKEN_ALGORITHMS = ["RS256"];
 
 const validateBeforeDeadline = async (
   options: Parameters<typeof validateToken>[0],
@@ -505,6 +509,19 @@ export const KindeAuthProvider = ({
           ]).finally(() => clearTimeout(timeoutId));
 
           const enhancedSecurity = config.enhancedSecurity || false;
+          // With any of these options jwt-validator checks exp (required),
+          // nbf, iss and alg on every platform, not just the signature.
+          // Only ID tokens carry a fixed audience (the client ID); Kinde
+          // access tokens hold the requested API audiences, often none.
+          const tokenClaimChecks = {
+            issuer: issuerForDomain(domain),
+            clockTolerance: CLOCK_SKEW_SECONDS,
+            algorithms: TOKEN_ALGORITHMS,
+          };
+          const idTokenClaimChecks = {
+            ...tokenClaimChecks,
+            audience: clientId,
+          };
           if (stepUpOptions) {
             const { accessToken, idToken, refreshToken } = exchangeCodeResponse;
             if (!accessToken || !idToken) {
@@ -522,7 +539,7 @@ export const KindeAuthProvider = ({
               const stepUpValidationDeadline =
                 Date.now() + TOKEN_VALIDATION_TIMEOUT_MS;
               const idTokenValidationResult = await validateBeforeDeadline(
-                { token: idToken, domain },
+                { token: idToken, domain, ...idTokenClaimChecks },
                 stepUpValidationDeadline,
               );
               if (!idTokenValidationResult.valid) {
@@ -530,7 +547,7 @@ export const KindeAuthProvider = ({
               }
 
               const accessTokenValidationResult = await validateBeforeDeadline(
-                { token: accessToken, domain },
+                { token: accessToken, domain, ...tokenClaimChecks },
                 stepUpValidationDeadline,
               );
               if (!accessTokenValidationResult.valid) {
@@ -571,8 +588,8 @@ export const KindeAuthProvider = ({
               matchesFreshness =
                 typeof authTime === "number" &&
                 Number.isFinite(authTime) &&
-                authTime >= earliest - STEP_UP_CLOCK_SKEW_SECONDS &&
-                authTime <= now + STEP_UP_CLOCK_SKEW_SECONDS;
+                authTime >= earliest - CLOCK_SKEW_SECONDS &&
+                authTime <= now + CLOCK_SKEW_SECONDS;
             }
 
             if (!matchesAcr || !matchesFreshness) {
@@ -588,14 +605,22 @@ export const KindeAuthProvider = ({
           const loginIdTokenValidationResult =
             validateLoginTokens && exchangeCodeResponse.idToken
               ? await validateBeforeDeadline(
-                  { token: exchangeCodeResponse.idToken, domain },
+                  {
+                    token: exchangeCodeResponse.idToken,
+                    domain,
+                    ...idTokenClaimChecks,
+                  },
                   loginDeadline,
                 )
               : undefined;
           const loginAccessTokenValidationResult =
             validateLoginTokens && exchangeCodeResponse.accessToken
               ? await validateBeforeDeadline(
-                  { token: exchangeCodeResponse.accessToken, domain },
+                  {
+                    token: exchangeCodeResponse.accessToken,
+                    domain,
+                    ...tokenClaimChecks,
+                  },
                   loginDeadline,
                 )
               : undefined;
