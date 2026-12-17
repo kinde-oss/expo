@@ -327,7 +327,10 @@ describe("storage helpers", () => {
   });
 
   it("opens the remote logout session even when only persisted web state remains", async () => {
-    const openAuthSession = vi.fn(async () => undefined);
+    const openAuthSession = vi.fn(
+      async (_url: string, _redirectUri: string, _options?: unknown) =>
+        undefined,
+    );
 
     await performRemoteLogout({
       discovery: {
@@ -351,7 +354,10 @@ describe("storage helpers", () => {
   });
 
   it("preserves existing logout query params while encoding the redirect URI", async () => {
-    const openAuthSession = vi.fn(async () => undefined);
+    const openAuthSession = vi.fn(
+      async (_url: string, _redirectUri: string, _options?: unknown) =>
+        undefined,
+    );
 
     await performRemoteLogout({
       discovery: {
@@ -375,7 +381,10 @@ describe("storage helpers", () => {
   });
 
   it("prioritizes hosted logout when discovery.endSessionEndpoint is present", async () => {
-    const openAuthSession = vi.fn(async () => undefined);
+    const openAuthSession = vi.fn(
+      async (_url: string, _redirectUri: string, _options?: unknown) =>
+        undefined,
+    );
 
     await performRemoteLogout({
       discovery: {
@@ -399,7 +408,10 @@ describe("storage helpers", () => {
   });
 
   it("does nothing when no logout endpoint exists", async () => {
-    const openAuthSession = vi.fn(async () => undefined);
+    const openAuthSession = vi.fn(
+      async (_url: string, _redirectUri: string, _options?: unknown) =>
+        undefined,
+    );
 
     await performRemoteLogout({
       discovery: null,
@@ -411,7 +423,10 @@ describe("storage helpers", () => {
   });
 
   it("forwards browser options to the auth session (e.g. preferEphemeralSession)", async () => {
-    const openAuthSession = vi.fn(async () => undefined);
+    const openAuthSession = vi.fn(
+      async (_url: string, _redirectUri: string, _options?: unknown) =>
+        undefined,
+    );
 
     await performRemoteLogout({
       discovery: {

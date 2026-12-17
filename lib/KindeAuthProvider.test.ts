@@ -1202,7 +1202,8 @@ describe("KindeAuthProvider token session lock", () => {
       let fail!: (error: Error) => void;
       mocked.stepUp.mockReturnValueOnce(
         new Promise((resolve, reject) => {
-          finish = resolve;
+          // The step-up builder only needs the URL in this scenario.
+          finish = resolve as unknown as typeof finish;
           fail = reject;
         }),
       );
