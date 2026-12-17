@@ -2651,6 +2651,59 @@ describe("KindeAuthProvider edge cases", () => {
     );
   });
 
+  describe("enhanced security claim checks", () => {
+    it("expects the https issuer when the domain is configured over http", async () => {
+      const { auth } = await createProvider(undefined, {
+        domain: "http://auth.example.com/",
+        enhancedSecurity: true,
+      });
+
+      await expect(auth.login()).resolves.toMatchObject({ success: true });
+
+      expect(mocked.validateToken).toHaveBeenCalledWith(
+        expect.objectContaining({
+          token: "id-token",
+          issuer: "https://auth.example.com",
+        }),
+      );
+      expect(mocked.validateToken).toHaveBeenCalledWith(
+        expect.objectContaining({
+          token: "access-token",
+          issuer: "https://auth.example.com",
+        }),
+      );
+    });
+
+    it("checks issuer, lifetime, algorithm and ID token audience on step-up tokens", async () => {
+      const { auth } = await createProvider(undefined, {
+        enhancedSecurity: true,
+      });
+      mocked.exchangeCodeAsync.mockResolvedValueOnce({
+        accessToken: "stepped-up-access-token",
+        idToken: "stepped-up-id-token",
+        refreshToken: "RT2",
+      });
+
+      await auth.stepUp({ acr: "mfa" });
+
+      expect(mocked.validateToken).toHaveBeenNthCalledWith(1, {
+        token: "stepped-up-id-token",
+        domain: "https://example.kinde.com",
+        issuer: "https://example.kinde.com",
+        audience: "client-id",
+        clockTolerance: 30,
+        algorithms: ["RS256"],
+      });
+      expect(mocked.validateToken).toHaveBeenNthCalledWith(2, {
+        token: "stepped-up-access-token",
+        domain: "https://example.kinde.com",
+        issuer: "https://example.kinde.com",
+        clockTolerance: 30,
+        algorithms: ["RS256"],
+      });
+    });
+  });
+
   describe("enhanced security login", () => {
     it("stores both tokens when they validate", async () => {
       const { auth, storage } = await createProvider(undefined, {
@@ -2662,10 +2715,17 @@ describe("KindeAuthProvider edge cases", () => {
       expect(mocked.validateToken).toHaveBeenCalledWith({
         token: "id-token",
         domain: "https://example.kinde.com",
+        issuer: "https://example.kinde.com",
+        audience: "client-id",
+        clockTolerance: 30,
+        algorithms: ["RS256"],
       });
       expect(mocked.validateToken).toHaveBeenCalledWith({
         token: "access-token",
         domain: "https://example.kinde.com",
+        issuer: "https://example.kinde.com",
+        clockTolerance: 30,
+        algorithms: ["RS256"],
       });
       expect(storage.setSessionItem).toHaveBeenCalledWith(
         StorageKeys.idToken,
