@@ -221,4 +221,23 @@ describe("ExpoSecureStore", () => {
     expect(mockedSecureStore.deleteItemAsync).not.toHaveBeenCalled();
     expect(mockedSecureStore.setItemAsync).not.toHaveBeenCalled();
   });
+
+  it("warns when cleanup after a failed write is incomplete", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = new ExpoSecureStore();
+    const error = new Error("Chunk write failed");
+    mockedSecureStore.getItemAsync.mockResolvedValue(null);
+    mockedSecureStore.setItemAsync.mockRejectedValue(error);
+    mockedSecureStore.deleteItemAsync.mockRejectedValue(
+      new Error("Delete failed"),
+    );
+
+    await expect(
+      store.setSessionItem(StorageKeys.accessToken, "token"),
+    ).rejects.toBe(error);
+    expect(warn).toHaveBeenCalledWith(
+      "[Kinde] SecureStore chunk cleanup was incomplete after a failed write.",
+    );
+    warn.mockRestore();
+  });
 });

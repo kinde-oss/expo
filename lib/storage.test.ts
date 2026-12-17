@@ -428,4 +428,16 @@ describe("storage helpers", () => {
       { preferEphemeralSession: true },
     );
   });
+
+  it("ignores a non-string refresh token in insecure storage", async () => {
+    const { localStorage } = installLocalStorageStub();
+    const primaryStorage = await createSessionStorage({
+      platformOS: "web",
+      windowObject: { localStorage },
+    });
+    const insecureStorage = getInsecureStorage()!;
+    vi.spyOn(insecureStorage, "getSessionItem").mockResolvedValue(42);
+
+    await expect(getPersistedRefreshToken(primaryStorage)).resolves.toBeNull();
+  });
 });
