@@ -10,8 +10,16 @@ export default defineConfig({
     },
     coverage: {
       provider: "v8",
-      reporter: ["text", "json", "html"],
+      reporter: ["text", "json", "html", "lcov"],
+      include: ["lib/**/*.{ts,tsx}"],
+      thresholds: {
+        statements: 95,
+        branches: 95,
+        functions: 95,
+        lines: 95,
+      },
       exclude: [
+        "lib/**/*.{test,spec}.{ts,tsx}",
         "node_modules/",
         "dist/",
         "test-kinde-expo/",
