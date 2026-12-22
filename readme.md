@@ -15,6 +15,12 @@ npx nypm add @kinde/expo
 
 This package supports Expo SDK 56, 57 and 58.
 
+It needs these Expo packages as peer dependencies. Install any your app does not already have:
+
+```bash
+npx expo install expo-auth-session expo-crypto expo-secure-store expo-web-browser
+```
+
 ## **Environment variables**
 
 The redirection URL is automatically computed using Expo Auth Session `makeRedirectUri` function. You can find more information in the [Expo Auth Session `makeRedirectUri` docs](https://docs.expo.dev/versions/latest/sdk/auth-session/#makeRedirectUri).
@@ -89,6 +95,76 @@ export default function Authentication() {
   );
 }
 ```
+
+## Step-up authentication
+
+Step-up asks a signed-in user to verify again before a sensitive action, such as changing payout details. You say how strong the verification must be, how recent, or both.
+
+```tsx
+import {
+  useKindeAuth,
+  UnmetAuthenticationRequirementsError,
+} from "@kinde/expo";
+import { Pressable, Text } from "react-native";
+
+export default function ApprovePayout() {
+  const kinde = useKindeAuth();
+
+  const handleApprove = async () => {
+    const requirement = { acr: "mfa", maxAge: 300 } as const;
+
+    // Skip the prompt if the session already meets the requirement
+    if (!(await kinde.hasAuthenticationContext(requirement))) {
+      try {
+        const result = await kinde.stepUp(requirement);
+        if (!result.success) {
+          // Cancelled, timed out or failed: result.errorMessage says why
+          return;
+        }
+      } catch (error) {
+        if (error instanceof UnmetAuthenticationRequirementsError) {
+          // The user can't meet this requirement. Don't retry the same request.
+          return;
+        }
+        throw error;
+      }
+    }
+
+    // Verified: continue with the sensitive action
+  };
+
+  return (
+    <Pressable onPress={handleApprove}>
+      <Text>Approve payout</Text>
+    </Pressable>
+  );
+}
+```
+
+### Options
+
+`stepUp` takes the same options as `login`, plus at least one of:
+
+| Option   | Value              | Meaning                                                                                              |
+| -------- | ------------------ | ---------------------------------------------------------------------------------------------------- |
+| `acr`    | `"mfa"` or `"phr"` | Required level: multi-factor, or phishing-resistant (such as a passkey). `phr` also satisfies `mfa`. |
+| `maxAge` | seconds            | How long ago the user may have last verified. `0` always asks for a new verification.                |
+
+### Result and errors
+
+- `stepUp` resolves with the same result as `login`: `{ success: true, accessToken, idToken }` or `{ success: false, errorMessage }`.
+- It throws `UnmetAuthenticationRequirementsError` when Kinde can't collect the requested verification, and `LoginRequiredError` when the user has to sign in again. Both are exported from `@kinde/expo` and carry the requested `acr` and `maxAge`.
+- A successful step-up also fires the `onEvent` callback with the `stepUp` event.
+
+### Checking the current session
+
+- `hasAuthenticationContext({ acr, maxAge })` resolves to `true` when the current session already meets the requirement.
+- `getAuthenticationContext()` resolves to `{ acr, amr, authTime }` for the current session, or `null` when there is none.
+- `isStepUpSupported()` resolves to `false` when your Kinde domain doesn't support step-up. In that case Kinde ignores `acr` and `maxAge`, so check it before relying on step-up.
+
+### Web
+
+On web, `stepUp` opens the verification in a popup window. Call it directly from a press or click handler so the browser doesn't block the popup. If it is blocked, or a verification is already open, `stepUp` resolves with `success: false`.
 
 ## Using Utility Functions
 
