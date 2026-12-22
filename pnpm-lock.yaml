@@ -208,8 +208,8 @@ importers:
         specifier: ^0.2.0
         version: 0.2.5
       '@kinde/jwt-validator':
-        specifier: ^0.4.2
-        version: 0.4.5
+        specifier: ^0.5.0
+        version: 0.5.0
       '@vitejs/plugin-react':
         specifier: ^6.0.1
         version: 6.1.1(babel-plugin-react-compiler@1.0.0)(vite@8.3.4(@types/node@24.19.2)(terser@5.49.2)(yaml@2.9.0))
@@ -901,8 +901,8 @@ packages:
   '@kinde/jwt-decoder@0.2.5':
     resolution: {integrity: sha512-du2JjKb560YJCwM1chjkpZBbg6q3v2RX1JfT1Dbhl0QjrmKsWFTZvFja34rdjacps0CjdA4nE3XHPzMDejbg5g==}
 
-  '@kinde/jwt-validator@0.4.5':
-    resolution: {integrity: sha512-oXrLhl4bYUv8TPiKthh23IC6XM5j0paIeKnCpSpHyKLOIowFQhkCx1oml8BZcpEdgn0qo4sIIESReKpp/mLJIA==}
+  '@kinde/jwt-validator@0.5.0':
+    resolution: {integrity: sha512-h7YdLHEFcHf/+2Rh2fS7qI4cW5L6P6dcHVWF1cFZunHhLn/f/QDy9qRW83IBEFD0bRd9HEs/MSNrmBrNnYq95A==}
 
   '@oxc-project/types@0.153.0':
     resolution: {integrity: sha512-jSNrRIyvPVLL5E1z/tS5zLAprosGz/FuI1PWwEOz59j3E4TTTzSpqKb/RDGqJhhW0QHYISGXxq582wGx6T11Tw==}
@@ -4522,7 +4522,7 @@ snapshots:
 
   '@kinde/jwt-decoder@0.2.5': {}
 
-  '@kinde/jwt-validator@0.4.5':
+  '@kinde/jwt-validator@0.5.0':
     dependencies:
       '@kinde/jwt-decoder': 0.2.5
       jsrsasign: 11.1.5

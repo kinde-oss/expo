@@ -66,7 +66,7 @@
   "dependencies": {
     "@kinde/js-utils": "0.33.0",
     "@kinde/jwt-decoder": "^0.2.0",
-    "@kinde/jwt-validator": "^0.4.2",
+    "@kinde/jwt-validator": "^0.5.0",
     "@vitejs/plugin-react": "^6.0.1",
     "base-64": "^1.0.0",
     "dotenv": "^17.0.0"
